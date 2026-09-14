@@ -4,6 +4,24 @@ All notable changes to `libdave-swift` are documented here. The version is the
 SemVer Git tag (for example, `1.3.1`); `Package.swift` intentionally does not
 carry a second, independently mutable version number.
 
+## Unreleased
+
+### Changed
+
+- `configureForDiscordVoice(groupId:)` and `DaveError.invalidDiscordGroupId`
+  now state that the group ID is the **voice channel** Snowflake. They
+  previously said guild, which is wrong: native libdave ignores every Commit
+  for a different group, so a guild-ID session joins by Welcome and then falls
+  an epoch behind at the first membership change.
+
+### Validation
+
+- `RuntimeMLSIntegrationTests` adds a fourth and fifth member after the
+  Welcome-joined third member, once with that member's own Commit selected and
+  once with another member's, and verifies a shared epoch and decryptable media
+  at every step. The test helper accepts any number of further `ADD_PACKAGE`
+  arrivals.
+
 ## [4.0.0] - 2026-08-27
 
 ### Release recommendation

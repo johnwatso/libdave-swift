@@ -89,6 +89,25 @@ int main(int argc, char** argv)
         const auto [rekeyCommit, rekeyWelcome] = sender.SplitCommitWelcome(rekeyCommitWelcome);
         std::cout << "REKEY_COMMIT " << Hex(rekeyCommit) << std::endl;
         std::cout << "REKEY_WELCOME " << Hex(rekeyWelcome) << std::endl;
+
+        // Optional further arrivals, one epoch each, until the test closes
+        // stdin. Discord proposes every add in the group's current epoch.
+        uint32_t epoch = 2;
+        std::string line;
+        const std::string addPrefix = "ADD_PACKAGE ";
+        while (std::getline(std::cin, line)) {
+            if (line.rfind(addPrefix, 0) != 0) {
+                throw std::runtime_error("expected ADD_PACKAGE command");
+            }
+            const auto addPackage = Unhex(line.substr(addPrefix.size()));
+            std::cout << "ADD_PROPOSAL " << Hex(sender.ProposeAdd(epoch, addPackage)) << std::endl;
+
+            const auto addCommitWelcome = Unhex(ReadPayload("ADD_COMMIT_WELCOME"));
+            const auto [addCommit, addWelcome] = sender.SplitCommitWelcome(addCommitWelcome);
+            std::cout << "ADD_COMMIT " << Hex(addCommit) << std::endl;
+            std::cout << "ADD_WELCOME " << Hex(addWelcome) << std::endl;
+            ++epoch;
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ERROR " << error.what() << std::endl;

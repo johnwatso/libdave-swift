@@ -148,6 +148,86 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         let rekeyedPlaintextC = try await sessionC.decryptDiscordAudioFrame(rekeyedCiphertext, from: userA)
         XCTAssertEqual(rekeyedPlaintextB, plaintext)
         XCTAssertEqual(rekeyedPlaintextC, plaintext)
+
+        // Discord rolls the group over on every arrival, and a member that
+        // itself joined by Welcome must follow each later epoch. Add D with
+        // that member's own commit selected, then E with another member's, so
+        // own-commit and foreign-commit application both happen after a join.
+        let arrivals: [(joiner: String, committer: String, transitionId: UInt64)] = [
+            ("3456345634563456", userC, 2),
+            ("7890789078907890", userA, 3)
+        ]
+        var members: [(userId: String, session: DaveSessionCoordinator)] = [
+            (userA, sessionA), (userB, sessionB), (userC, sessionC)
+        ]
+        var previousAuthenticator = rekeyedAuthenticatorA
+        for arrival in arrivals {
+            let joinerSession = DaveSessionCoordinator()
+            try await joinerSession.configureForDiscordVoice(
+                groupId: groupId,
+                selfUserId: arrival.joiner,
+                protocolVersion: 1
+            )
+            _ = try await joinerSession.registerDiscordExternalSender(externalSender, publishInitialKeyPackage: false)
+            let expectedUsers = Set(members.map(\.userId) + [arrival.joiner])
+
+            let joinerPackage = try await joinerSession.getMarshalledKeyPackage()
+            let addProposal = try helper.exchange(
+                command: "ADD_PACKAGE",
+                payload: joinerPackage,
+                response: "ADD_PROPOSAL"
+            )
+            var committerCommitWelcome: Data?
+            for member in members {
+                let result = try await member.session.processDiscordProposalsForOutbound(
+                    addProposal,
+                    recognizedUserIds: expectedUsers.sorted()
+                )
+                guard case .mlsCommitWelcome(let commitWelcome) = result.outboundActions.first else {
+                    return XCTFail("\(member.userId) did not answer transition \(arrival.transitionId) proposals")
+                }
+                if member.userId == arrival.committer {
+                    committerCommitWelcome = commitWelcome
+                }
+            }
+
+            try helper.write(command: "ADD_COMMIT_WELCOME", payload: try XCTUnwrap(committerCommitWelcome))
+            let addCommit = try helper.readPayload(named: "ADD_COMMIT")
+            let addWelcome = try helper.readPayload(named: "ADD_WELCOME")
+            for member in members {
+                let staged = try await member.session.processDiscordCommitForOutbound(
+                    addCommit,
+                    transitionId: arrival.transitionId
+                )
+                if case .invalidCommitWelcome = staged.outboundActions.first {
+                    return XCTFail("\(member.userId) rejected commit \(arrival.transitionId)")
+                }
+            }
+            _ = try await joinerSession.processDiscordWelcomeForOutbound(
+                addWelcome,
+                transitionId: arrival.transitionId,
+                recognizedUserIds: expectedUsers.sorted()
+            )
+            members.append((arrival.joiner, joinerSession))
+
+            var authenticators: [Data] = []
+            for member in members {
+                let executed = await member.session.executeDiscordTransition(arrival.transitionId)
+                XCTAssertTrue(executed.mediaReady, "\(member.userId) after transition \(arrival.transitionId)")
+                XCTAssertEqual(Set(executed.rosterUserIds), expectedUsers)
+                let authenticator = try await member.session.epochAuthenticator()
+                authenticators.append(try XCTUnwrap(authenticator))
+            }
+            XCTAssertNotEqual(authenticators.first, previousAuthenticator)
+            XCTAssertEqual(Set(authenticators).count, 1, "every member must share epoch \(arrival.transitionId + 1)")
+            previousAuthenticator = authenticators.first
+
+            let frameFromC = try await sessionC.encryptDiscordAudioFrame(plaintext, ssrc: 43)
+            for member in members where member.userId != userC {
+                let decrypted = try await member.session.decryptDiscordAudioFrame(frameFromC, from: userC)
+                XCTAssertEqual(decrypted, plaintext, "\(member.userId) decrypting C after transition \(arrival.transitionId)")
+            }
+        }
     }
 
     private static var integrationHelperURL: URL {

@@ -209,7 +209,10 @@ public actor DaveSessionCoordinator {
 
     /// Configures the coordinator specifically for Discord Voice usage.
     /// - Parameters:
-    ///   - groupId: The target group identifier.
+    ///   - groupId: The voice channel Snowflake, which Discord uses as the MLS
+    ///     group ID. Do not pass the guild ID: a Welcome still joins, but native
+    ///     libdave ignores every later Commit for a different group, so the
+    ///     session falls an epoch behind at the first membership change.
     ///   - selfUserId: The local client user ID.
     ///   - protocolVersion: The target protocol version (e.g. 1).
     public func configureForDiscordVoice(groupId: UInt64, selfUserId: String, protocolVersion: UInt16) throws {

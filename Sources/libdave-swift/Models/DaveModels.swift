@@ -528,7 +528,7 @@ public enum DaveError: Error, LocalizedError, Sendable {
         case .invalidDiscordUserId(let userId):
             return "Invalid Discord user ID: '\(userId)'. Expected a non-zero unsigned decimal Snowflake."
         case .invalidDiscordGroupId(let groupId):
-            return "Invalid Discord group ID: '\(groupId)'. Expected a non-zero Guild Snowflake."
+            return "Invalid Discord group ID: '\(groupId)'. Expected the non-zero voice channel Snowflake."
         case .unsupportedProtocolVersion(let requested, let maximumSupported):
             return "Unsupported DAVE protocol version \(requested). This library supports versions 1 through \(maximumSupported)."
         case .externalSenderRequired:
