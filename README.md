@@ -29,7 +29,7 @@ Add a tagged release to `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/johnwatso/libdave-swift.git", exact: "3.0.1")
+    .package(url: "https://github.com/johnwatso/libdave-swift.git", exact: "4.0.1")
 ]
 ```
 
@@ -48,7 +48,7 @@ In Xcode, use **File → Add Package Dependencies…**, enter the repository URL
 
 ## Quick start
 
-Feed the coordinator the real DAVE payloads received from Discord's Voice gateway. IDs must be non-zero decimal Discord Snowflakes.
+Feed the coordinator the real DAVE payloads received from Discord's Voice gateway. Use the **voice channel Snowflake** as the MLS group ID. Passing the guild ID can let a Welcome succeed while later Commits are ignored. Channel and user IDs must be non-zero decimal Discord Snowflakes.
 
 ```swift
 import Foundation
@@ -57,7 +57,7 @@ import libdave_swift
 let coordinator = DaveSessionCoordinator(authSessionId: persistentSessionID)
 
 try await coordinator.configureDiscordVoiceSession(
-    groupId: guildID,
+    groupId: voiceChannelID,
     selfUserId: selfUserID,
     protocolVersion: daveVersion
 )
@@ -84,12 +84,18 @@ let transition = try await coordinator.consumeDiscordGatewayEvent(
 )
 try await deliver(transition)
 
-// Do not process media until Discord sends the matching Execute Transition.
-let executed = try await coordinator.consumeDiscordGatewayEvent(
-    .executeTransition(transitionID)
-)
-try await deliver(executed)
-guard executed.mediaReady else { throw DaveError.mediaNotReady }
+// A successful initialization Welcome (ID zero) activates immediately.
+// For other IDs, handle Execute only when the gateway actually sends it.
+var ready = transition.mediaReady
+if transitionID != 0 && !ready && !transition.needsRecovery {
+    try await waitForMatchingExecute(transitionID)
+    let executed = try await coordinator.consumeDiscordGatewayEvent(
+        .executeTransition(transitionID)
+    )
+    try await deliver(executed)
+    ready = executed.mediaReady
+}
+guard ready else { throw DaveError.mediaNotReady }
 
 let encrypted = try await coordinator.encryptDiscordAudioFrame(opusFrame, ssrc: audioSSRC)
 let decrypted = try await coordinator.decryptDiscordAudioFrame(
@@ -97,6 +103,8 @@ let decrypted = try await coordinator.decryptDiscordAudioFrame(
     from: remoteSnowflakeID
 )
 ```
+
+Here `waitForMatchingExecute` represents your gateway adapter. Keep consuming events while waiting. If Execute arrived before the Welcome, the coordinator can already report `mediaReady`. A sole-member reset with ID zero stays paused until a real Commit or Welcome supplies a ratchet.
 
 After reconnecting, use `pendingDiscordGatewayActions()` to resend unacknowledged actions. Check `recoveryHint` for recovery work, and surface `unrecognizedRosterUserIds` after a transition. The [migration guide](Docs/MIGRATING_TO_2.0.md) documents the complete gateway contract.
 
@@ -106,9 +114,13 @@ After reconnecting, use `pendingDiscordGatewayActions()` to resend unacknowledge
 swift test
 ```
 
+If macOS code signing reports Finder information on a generated test bundle
+in a synced checkout, use a local build directory with
+`swift test --scratch-path "$TMPDIR/libdave-swift-build"`.
+
 `Scripts/build-native-framework.sh` rebuilds the pinned native stack and its
 test-only external sender. The resulting runtime integration test establishes
-and rekeys a real three-member MLS group and exchanges encrypted media; see the
+and rekeys a real five-member MLS group and exchanges encrypted media. See the
 [integration contract](Docs/MLS_INTEGRATION_FIXTURES.md). Native versions,
 licenses, SBOM, and verification instructions are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -27,11 +27,13 @@ public enum DavePersistedIdentityStore {
     /// `XDG_CONFIG_HOME`, so it is read at call time rather than cached.
     public static var directoryURL: URL {
         let configHome: URL
-        if let xdg = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
+        let environment = ProcessInfo.processInfo.environment
+        if let xdg = environment["XDG_CONFIG_HOME"] {
             configHome = URL(fileURLWithPath: xdg, isDirectory: true)
         } else {
-            configHome = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".config", isDirectory: true)
+            let home = environment["HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+                ?? FileManager.default.homeDirectoryForCurrentUser
+            configHome = home.appendingPathComponent(".config", isDirectory: true)
         }
         return configHome.appendingPathComponent(storageDirectoryName, isDirectory: true)
     }
@@ -46,13 +48,21 @@ public enum DavePersistedIdentityStore {
             return []
         }
 
-        // The native backend names files "<authSessionId>-<generation>-<index>.key".
-        // Match on that prefix so purging one identity cannot remove another
-        // whose id merely starts with the same characters.
-        let prefix = authSessionId.map { "\($0)-" }
+        // Native MakeKeyID appends "-<cipher suite>-<key version>". The ID
+        // itself can contain any number of hyphens, including numeric parts.
+        let suffix = ".\(keyFileExtension)"
         return names
-            .filter { $0.hasSuffix(".\(keyFileExtension)") }
-            .filter { prefix.map($0.hasPrefix) ?? true }
+            .filter { name in
+                guard name.hasSuffix(suffix) else { return false }
+                guard let authSessionId else { return true }
+                let prefix = authSessionId + "-"
+                guard name.hasPrefix(prefix) else { return false }
+                let fields = name.dropFirst(prefix.count).dropLast(suffix.count)
+                    .split(separator: "-", omittingEmptySubsequences: false)
+                return fields.count == 2 && fields.allSatisfy {
+                    !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) }
+                }
+            }
             .sorted()
             .map { directory.appendingPathComponent($0) }
     }
@@ -60,8 +70,8 @@ public enum DavePersistedIdentityStore {
     /// Deletes the persisted signature identity for one `authSessionId`.
     ///
     /// Call this on logout or account switch: without it, the signature key
-    /// outlives the credential it was created for. The client transparently
-    /// generates a new identity the next time that `authSessionId` is used.
+    /// outlives the credential it was created for. This removes files only.
+    /// Native MLS may cache an identity until process exit.
     ///
     /// - Returns: The number of key files removed.
     @discardableResult
@@ -78,6 +88,17 @@ public enum DavePersistedIdentityStore {
         try remove(identityFileURLs())
     }
 
+    /// Native MLS creates the directory during initialization. Create it
+    /// privately first, then repair older stores before any key is used.
+    internal static func prepareStorage() throws {
+        try FileManager.default.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        hardenStoragePermissions()
+    }
+
     /// Restricts the identity directory to the current user.
     ///
     /// Best-effort and non-throwing: a host that cannot tighten permissions
@@ -91,8 +112,7 @@ public enum DavePersistedIdentityStore {
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            // Nothing persisted yet. The directory is created by native code on
-            // first use, and hardening runs again on the next session creation.
+            // Nothing persisted yet.
             return true
         }
 

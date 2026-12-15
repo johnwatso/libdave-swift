@@ -313,7 +313,7 @@ final class RobustnessTests: XCTestCase {
         )
 
         let authSessionId = "purge-test-\(UUID().uuidString)"
-        let otherSessionId = "other-\(UUID().uuidString)"
+        let otherSessionId = "\(authSessionId)-mobile"
 
         for id in [authSessionId, otherSessionId] {
             let coordinator = DaveSessionCoordinator(authSessionId: id)
@@ -323,6 +323,10 @@ final class RobustnessTests: XCTestCase {
                 protocolVersion: 1
             )
             _ = try await coordinator.getMarshalledKeyPackage()
+            // Check first use before a second session can repair the directory.
+            let directoryMode = try FileManager.default
+                .attributesOfItem(atPath: DavePersistedIdentityStore.directoryURL.path)[.posixPermissions] as? NSNumber
+            XCTAssertEqual(directoryMode?.intValue, 0o700)
         }
 
         XCTAssertFalse(
@@ -330,19 +334,18 @@ final class RobustnessTests: XCTestCase {
             "the identity under test must have been persisted"
         )
 
-        // The native library leaves the directory 0755, which lets any local
-        // user enumerate which identities exist.
-        let directoryMode = try FileManager.default
-            .attributesOfItem(atPath: DavePersistedIdentityStore.directoryURL.path)[.posixPermissions] as? NSNumber
-        XCTAssertEqual(directoryMode?.intValue, 0o700, "the identity directory must be private to the user")
-
         for url in DavePersistedIdentityStore.identityFileURLs() {
             let mode = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
             XCTAssertEqual(mode?.intValue, 0o600, "signature key files must not be readable by other users")
         }
 
         // Purging one identity must not touch another's key material.
+        let otherFiles = DavePersistedIdentityStore.identityFileURLs(authSessionId: otherSessionId)
+        XCTAssertFalse(otherFiles.isEmpty)
+        let matches = DavePersistedIdentityStore.identityFileURLs(authSessionId: authSessionId)
+        XCTAssertTrue(Set(matches).isDisjoint(with: otherFiles))
         let removed = try DavePersistedIdentityStore.purge(authSessionId: authSessionId)
+        XCTAssertEqual(DavePersistedIdentityStore.identityFileURLs(), otherFiles)
         XCTAssertGreaterThan(removed, 0)
         XCTAssertTrue(DavePersistedIdentityStore.identityFileURLs(authSessionId: authSessionId).isEmpty)
         XCTAssertFalse(

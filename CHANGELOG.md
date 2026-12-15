@@ -4,15 +4,33 @@ All notable changes to `libdave-swift` are documented here. The version is the
 SemVer Git tag (for example, `1.3.1`); `Package.swift` intentionally does not
 carry a second, independently mutable version number.
 
-## Unreleased
+## [4.0.1] - 2026-12-15
+
+Supports Apple Silicon Macs running macOS 26 or later. Requires Swift 6.
+
+### Fixed
+
+- Purging a persisted identity now matches its exact session ID, including
+  IDs with hyphens. First use creates the key directory with mode `0700`.
+- A full replay ledger or outbox now signals session recreation. Recovery
+  actions enter the queue together, preventing partial delivery on overflow.
+- An early Execute with ID zero completes the epoch-one sole-member reset
+  without starting a readiness timeout. Media stays paused until MLS supplies
+  a ratchet.
+- Transition diagnostics preserve the failure code and origin for wrapper
+  validation and roster policy errors.
+- The quick start uses the voice channel ID and covers immediate activation
+  for initialization transitions.
 
 ### Changed
 
+- The coordinator owns separate components for staged transitions and replay,
+  outbound delivery, media readiness, roster verification, and diagnostics.
+- Runtime integration tests fail when an explicitly configured external
+  sender helper is unavailable.
 - `configureForDiscordVoice(groupId:)` and `DaveError.invalidDiscordGroupId`
-  now state that the group ID is the **voice channel** Snowflake. They
-  previously said guild, which is wrong: native libdave ignores every Commit
-  for a different group, so a guild-ID session joins by Welcome and then falls
-  an epoch behind at the first membership change.
+  now specify the **voice channel** Snowflake. A guild ID can allow a Welcome
+  to succeed while later Commits are ignored at the first membership change.
 
 ### Validation
 

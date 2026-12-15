@@ -1,40 +1,10 @@
 import Foundation
-import CryptoKit
 import CDave
 
 /// High-level actor orchestrating the DAVE/MLS session, key ratchets, and media encryption.
 public actor DaveSessionCoordinator {
-    private enum TransitionKind: String {
-        case externalSender
-        case proposals
-        case welcome
-        case commit
-        case execute
-        case prepareEpoch
-    }
-
-    /// The next outbound ratchet is deliberately kept separate from the active
-    /// encryptor. Discord requires senders to keep using the old media context
-    /// until the matching Execute Transition arrives.
-    private struct StagedTransition {
-        let transitionId: UInt64
-        let outboundRatchet: DaveKeyRatchet?
-        let protocolVersion: UInt16
-        let source: TransitionKind
-        var executeSeen: Bool
-    }
-
-    private struct TransitionLedgerEntry {
-        let kind: TransitionKind
-        let transitionId: UInt64?
-        let payloadDigest: Data?
-        let actions: [DiscordDaveOutboundAction]
-        let recoveryHint: DaveRecoveryHint
-        var outboundActionIDs: [UUID]
-    }
-
     private struct ProcessedMlsTransition {
-        let kind: TransitionKind
+        let kind: DaveTransitionKind
         let didApply: Bool
         let outboundRatchet: DaveKeyRatchet?
     }
@@ -99,18 +69,11 @@ public actor DaveSessionCoordinator {
     /// callback work carries this value before it touches coordinator state.
     private var sessionGeneration: UInt64 = 0
 
-    /// Newer ratchets indexed by their Discord transition ID. They are only
-    /// installed into the outbound encryptor at Execute Transition.
-    private var stagedTransitions: [UInt64: StagedTransition] = [:]
-    private var stagedTransitionOrder: [UInt64] = []
-    /// A bounded replay ledger makes gateway resume/replay idempotent without
-    /// handing the same MLS commit/welcome to native code twice.
-    private var transitionLedger: [String: TransitionLedgerEntry] = [:]
-    private var transitionLedgerOrder: [String] = []
-    /// A bounded outbox lets the host retry the exact generated gateway bytes
-    /// if a WebSocket write fails before it is acknowledged.
-    private var pendingOutboundActions: [UUID: DiscordDaveOutboundAction] = [:]
-    private var pendingOutboundActionOrder: [UUID] = []
+    private var transitions = DaveTransitionStore()
+    private var outbox = DaveOutboundQueue()
+    private var readiness = DaveMediaReadiness()
+    private var roster = DaveRoster()
+    private var recorder = DaveDiagnosticRecorder()
 
     // Internal configurations
     private let authSessionId: String?
@@ -127,61 +90,17 @@ public actor DaveSessionCoordinator {
     private var isExternalSenderRegistered: Bool = false
     private var externalSenderState: DaveExternalSenderState = .missing
     private var externalSenderData: Data?
-    private var mediaReady: Bool = false
+    private var mediaReady: Bool { readiness.isReady }
     private var pendingEpoch: UInt64?
     private var pendingTransitionId: UInt64?
     private var pendingProtocolVersion: UInt16?
     private var lastRecoveryAction: DaveRecoveryAction?
     private var hasIssuedInitialKeyPackage: Bool = false
     private var hasSentInitialKeyPackage: Bool = false
-    /// Watchdog deadlines are tracked on a monotonic clock. Wall-clock time
-    /// moves: an NTP correction or a sleep/wake cycle would otherwise either
-    /// expire a healthy transition instantly or postpone a stalled one
-    /// indefinitely, and this watchdog is a safety boundary for media.
-    private var mediaReadinessWatchdogStartedAt: ContinuousClock.Instant?
-    /// Wall-clock companion, used only by the `Date`-based evaluation overload
-    /// that lets hosts and tests drive the watchdog from their own clock.
-    private var mediaReadinessWatchdogStartedDate: Date?
-    private var mediaReadinessWatchdogTimeout: TimeInterval
-    private var mediaReadinessWatchdogReason: String?
-    private var mediaReadinessWatchdogTask: Task<Void, Never>?
-    /// Last expiry, retained after the active wait is cleared so a diagnostics
-    /// snapshot can still report *why* media was revoked. Cleared when a new
-    /// wait begins or the session is reset.
-    private var mediaReadinessWatchdogExpiry: (reason: String, recoveryHint: DaveRecoveryHint)?
     /// Ledger and staged-transition entries dropped to stay inside the
     /// configured bounds. Surfaced through diagnostics so a host can see state
     /// aging out rather than guessing why an old replay was reprocessed.
     private var evictedTransitionCount: UInt64 = 0
-    /// MLS roster after the most recently applied transition.
-    private var rosterUserIds: [String] = []
-    /// Per-member signature captured from the applying commit/welcome, for
-    /// hosts that display or pin identity verification data.
-    private var rosterMemberSignatures: [String: Data] = [:]
-    /// Members the host most recently told us to expect. Populated from the
-    /// `recognizedUserIds` supplied with a Welcome or with proposals.
-    private var recognizedRosterUserIds: Set<String> = []
-    /// Roster members absent from `recognizedRosterUserIds`.
-    private var unrecognizedRosterUserIds: [String] = []
-
-    /// Monotonic sequence for diagnostic events, so a host can order them and
-    /// detect a gap without relying on timestamp resolution.
-    private var diagnosticEventSequence: UInt64 = 0
-    /// Bounded trace of recent state-machine events.
-    ///
-    /// It deliberately survives `reset()` and recovery: the events explaining
-    /// *why* a session was recreated are the ones a post-mortem needs, and each
-    /// event carries the session generation it belongs to. It holds no MLS
-    /// payloads, ratchets, or key material — only classifications and sizes.
-    private var traceEvents: [DaveDiagnosticEvent] = []
-    /// Live subscribers. Each has its own bounded buffer, so a slow consumer
-    /// degrades only its own stream. Held outside the actor's isolated state so
-    /// that `deinit` and a cancelled consumer can both tear down without
-    /// needing the actor to be alive.
-    private let eventBroadcaster = DaveDiagnosticEventBroadcaster()
-    /// Most recent structured failure, for hosts that branch on codes rather
-    /// than parsing `lastMlsError`.
-    private var lastFailureReport: DaveFailureReport?
     /// Opcode 21 with transition ID zero is Discord's sole-member-reset
     /// signal. It immediately executes the new *pending* local group, which
     /// is intentionally not media-ready until native MLS later establishes a
@@ -195,7 +114,6 @@ public actor DaveSessionCoordinator {
     public init(authSessionId: String? = nil, limits: DaveCoordinatorLimits = .default) {
         self.authSessionId = authSessionId
         self.limits = limits
-        self.mediaReadinessWatchdogTimeout = limits.mediaReadinessTimeout
     }
 
     deinit {
@@ -203,8 +121,8 @@ public actor DaveSessionCoordinator {
         // forever once the coordinator goes away: nothing else can ever finish
         // its stream. A host that builds a coordinator per voice connection
         // would leak one suspended task per connection.
-        eventBroadcaster.finishAll()
-        mediaReadinessWatchdogTask?.cancel()
+        recorder.broadcaster.finishAll()
+        readiness.cancel()
     }
 
     /// Configures the coordinator specifically for Discord Voice usage.
@@ -260,12 +178,8 @@ public actor DaveSessionCoordinator {
         activeTransitionId = nil
         decryptors.removeAll()
         assignedSsrcs.removeAll()
-        stagedTransitions.removeAll()
-        stagedTransitionOrder.removeAll()
-        transitionLedger.removeAll()
-        transitionLedgerOrder.removeAll()
-        pendingOutboundActions.removeAll()
-        pendingOutboundActionOrder.removeAll()
+        transitions = DaveTransitionStore()
+        outbox = DaveOutboundQueue()
         nextProposalFailureForTesting = nil
 
         // Clear tracking state
@@ -285,12 +199,9 @@ public actor DaveSessionCoordinator {
         hasIssuedInitialKeyPackage = false
         hasSentInitialKeyPackage = false
         soleMemberResetExecuteSeen = false
-        mediaReadinessWatchdogExpiry = nil
-        rosterUserIds.removeAll()
-        rosterMemberSignatures.removeAll()
-        recognizedRosterUserIds.removeAll()
-        unrecognizedRosterUserIds.removeAll()
-        clearMediaReadinessWatchdog()
+        roster = DaveRoster()
+        readiness.cancel()
+        readiness = DaveMediaReadiness()
     }
 
     /// Recreates the MLS session state and reinitializes with current settings.
@@ -358,7 +269,7 @@ public actor DaveSessionCoordinator {
             // after activation rather than falsely claiming media is ready.
             beginMediaReadinessWait(reason: "Legacy \(processed.kind.rawValue) applied; transition ID was not supplied")
         } catch {
-            failClosed(reason: "MLS transition failed: \(error.localizedDescription)")
+            failClosed(error, context: "MLS transition")
             throw error
         }
     }
@@ -437,70 +348,11 @@ public actor DaveSessionCoordinator {
         recognizedUserIds: [String],
         recoveryTimeout: TimeInterval? = nil
     ) throws -> DiscordDaveTransitionResult {
-        emit(
-            .gatewayEventReceived,
-            outcome: .observed,
+        try processOutboundTransition(
+            .welcome(welcome, recognizedUserIds: recognizedUserIds),
             transitionId: transitionId,
-            payloadByteCount: welcome.count,
-            detail: "welcome"
+            recoveryTimeout: recoveryTimeout
         )
-        if let cached = cachedTransitionResult(
-            kind: .welcome,
-            transitionId: transitionId,
-            payload: welcome
-        ) {
-            return cached
-        }
-        do {
-            try validateMlsTransitionIdentity(
-                kind: .welcome,
-                transitionId: transitionId,
-                payload: welcome
-            )
-            try ensureTransitionLedgerCapacity(
-                for: ledgerKey(kind: .welcome, transitionId: transitionId, payload: welcome)
-            )
-            let processed = try processMlsTransition(.welcome(welcome, recognizedUserIds: recognizedUserIds))
-            if processed.didApply, let ratchet = processed.outboundRatchet {
-                let executeAlreadySeen = try stageOutboundTransition(
-                    id: transitionId,
-                    ratchet: ratchet,
-                    source: .welcome,
-                    protocolVersion: pendingProtocolVersion ?? protocolVersion
-                )
-                // Initialization transitions use ID zero. Discord does not
-                // send Transition Ready/Execute around their Commit/Welcome;
-                // native MLS has already supplied the ratchet, so activate it
-                // immediately. Later nonzero transitions remain Execute-gated.
-                if transitionId == 0 {
-                    activateStagedTransition(transitionId, reason: "initialization welcome")
-                } else if executeAlreadySeen {
-                    activateStagedTransition(transitionId, reason: "Execute arrived before welcome")
-                } else if activeOutboundRatchet == nil {
-                    beginMediaReadinessWait(
-                        reason: "Welcome applied; waiting for Execute Transition \(transitionId)",
-                        timeout: recoveryTimeout
-                    )
-                }
-            }
-            // Transition ID zero is the sole-member-reset initialization
-            // signal. It executes immediately and must not emit Opcode 23.
-            let actions: [DiscordDaveOutboundAction] = transitionId == 0 ? [] : [.transitionReady(transitionId)]
-            let result = makeDiscordResult(actions: actions)
-            storeTransitionResult(
-                kind: .welcome,
-                transitionId: transitionId,
-                payload: welcome,
-                actions: result.outboundActions,
-                recoveryHint: result.recoveryHint
-            )
-            return result
-        } catch let error as DaveError where error.recoveryHint == .sendInvalidCommitWelcome {
-            return try recoverDiscordInvalidTransition(transitionId: transitionId, timeout: recoveryTimeout)
-        } catch {
-            failClosed(reason: "Welcome \(transitionId) failed: \(error.localizedDescription)")
-            throw error
-        }
     }
 
     /// Processes a Discord Commit transition and returns either transition-ready
@@ -511,67 +363,60 @@ public actor DaveSessionCoordinator {
         transitionId: UInt64,
         recoveryTimeout: TimeInterval? = nil
     ) throws -> DiscordDaveTransitionResult {
-        emit(
-            .gatewayEventReceived,
-            outcome: .observed,
-            transitionId: transitionId,
-            payloadByteCount: commit.count,
-            detail: "commit"
-        )
-        if let cached = cachedTransitionResult(
-            kind: .commit,
-            transitionId: transitionId,
-            payload: commit
-        ) {
-            return cached
+        try processOutboundTransition(.commit(commit), transitionId: transitionId, recoveryTimeout: recoveryTimeout)
+    }
+
+    /// Both message types share the same replay, activation and recovery rules.
+    private func processOutboundTransition(
+        _ transition: DiscordTransition,
+        transitionId: UInt64,
+        recoveryTimeout: TimeInterval?
+    ) throws -> DiscordDaveTransitionResult {
+        let kind: DaveTransitionKind
+        let payload: Data
+        switch transition {
+        case .welcome(let data, _): (kind, payload) = (.welcome, data)
+        case .commit(let data): (kind, payload) = (.commit, data)
         }
+        emit(
+            .gatewayEventReceived, outcome: .observed, transitionId: transitionId,
+            payloadByteCount: payload.count, detail: kind.rawValue
+        )
+        let key = DaveLedgerKey(kind: kind, transitionId: transitionId, payload: payload)
         do {
-            try validateMlsTransitionIdentity(
-                kind: .commit,
-                transitionId: transitionId,
-                payload: commit
-            )
-            try ensureTransitionLedgerCapacity(
-                for: ledgerKey(kind: .commit, transitionId: transitionId, payload: commit)
-            )
-            let processed = try processMlsTransition(.commit(commit))
+            try ensureAcceptingGatewayEvents()
+            try validateMlsPayload(payload, kind: kind.rawValue)
+            if let cached = cachedLedgerResult(for: key, payload: payload) { return cached }
+            if transitions.hasConflictingMLSKind(kind, id: transitionId) {
+                throw DaveError.transitionConflict(transitionId: transitionId)
+            }
+            try ensureTransitionLedgerCapacity(for: key)
+            let processed = try processMlsTransition(transition)
             if processed.didApply, let ratchet = processed.outboundRatchet {
                 let executeAlreadySeen = try stageOutboundTransition(
-                    id: transitionId,
-                    ratchet: ratchet,
-                    source: .commit,
+                    id: transitionId, ratchet: ratchet, source: kind,
                     protocolVersion: pendingProtocolVersion ?? protocolVersion
                 )
-                // See the Welcome path: a Commit carrying initialization ID
-                // zero establishes its returned ratchet immediately; ordinary
-                // transitions stay staged until their matching Execute.
+                // Initialization has no Ready/Execute exchange. Ordinary IDs
+                // require Execute, which may already have arrived on resume.
                 if transitionId == 0 {
-                    activateStagedTransition(transitionId, reason: "initialization commit")
+                    activateStagedTransition(transitionId, reason: "initialization \(kind.rawValue)")
                 } else if executeAlreadySeen {
-                    activateStagedTransition(transitionId, reason: "Execute arrived before commit")
+                    activateStagedTransition(transitionId, reason: "Execute arrived before \(kind.rawValue)")
                 } else if activeOutboundRatchet == nil {
                     beginMediaReadinessWait(
-                        reason: "Commit applied; waiting for Execute Transition \(transitionId)",
+                        reason: "\(kind.rawValue.capitalized) applied; waiting for Execute Transition \(transitionId)",
                         timeout: recoveryTimeout
                     )
                 }
             }
-            // See the corresponding Welcome path: initialization transition
-            // zero is immediately executable and has no ready acknowledgement.
             let actions: [DiscordDaveOutboundAction] = transitionId == 0 ? [] : [.transitionReady(transitionId)]
-            let result = makeDiscordResult(actions: actions)
-            storeTransitionResult(
-                kind: .commit,
-                transitionId: transitionId,
-                payload: commit,
-                actions: result.outboundActions,
-                recoveryHint: result.recoveryHint
-            )
-            return result
+            storeLedgerResult(key: key, payload: payload, actions: actions, recoveryHint: .none)
+            return makeDiscordResult(actions: actions)
         } catch let error as DaveError where error.recoveryHint == .sendInvalidCommitWelcome {
             return try recoverDiscordInvalidTransition(transitionId: transitionId, timeout: recoveryTimeout)
         } catch {
-            failClosed(reason: "Commit \(transitionId) failed: \(error.localizedDescription)")
+            failClosed(error, context: "\(kind.rawValue.capitalized) \(transitionId)")
             throw error
         }
     }
@@ -589,9 +434,8 @@ public actor DaveSessionCoordinator {
         guard handshakeState != .failed else {
             return makeDiscordResult(recoveryHint: .recreateSession)
         }
-        if let cached = cachedTransitionResult(kind: .execute, transitionId: transitionId, payload: nil) {
-            return cached
-        }
+        let key = DaveLedgerKey(kind: .execute, transitionId: transitionId, payload: nil)
+        if let cached = cachedLedgerResult(for: key, payload: nil) { return cached }
 
         // Discord's sole-member reset is sent as Opcode 24 (epoch 1), followed
         // by Opcode 21 with transition ID zero. Unlike normal transitions, it
@@ -603,50 +447,25 @@ public actor DaveSessionCoordinator {
             return executeDiscordSoleMemberReset()
         }
 
-        // A repeated Execute for the currently active context is a benign
-        // gateway replay. Do not create a placeholder that could later be
-        // mistaken for a fresh MLS transition after the ledger is pruned.
+        let hint: DaveRecoveryHint
         if activeTransitionId == transitionId {
-            let result = makeDiscordResult()
-            storeTransitionResult(
-                kind: .execute,
-                transitionId: transitionId,
-                payload: nil,
-                actions: result.outboundActions,
-                recoveryHint: result.recoveryHint
-            )
-            return result
-        }
-
-        if stagedTransitions[transitionId] != nil {
+            // A replay of the live context must never create an early Execute.
+            hint = .none
+        } else if transitions.staged[transitionId]?.outboundRatchet != nil {
             activateStagedTransition(transitionId, reason: "execute transition \(transitionId)")
-            let result = makeDiscordResult()
-            storeTransitionResult(
-                kind: .execute,
-                transitionId: transitionId,
-                payload: nil,
-                actions: result.outboundActions,
-                recoveryHint: result.recoveryHint
-            )
-            return result
+            hint = .none
+        } else {
+            stageExecuteBeforeMls(transitionId)
+            if activeOutboundRatchet == nil {
+                beginMediaReadinessWait(reason: "Execute Transition \(transitionId) arrived before MLS was ready")
+            }
+            hint = .retryLater
         }
 
-        // Gateway v8 may deliver a buffered Execute before the corresponding
-        // binary commit/welcome. Retain the signal; staging the matching MLS
-        // transition later activates it immediately.
-        stageExecuteBeforeMls(transitionId)
-        if activeOutboundRatchet == nil {
-            beginMediaReadinessWait(reason: "Execute Transition \(transitionId) arrived before MLS was ready")
-        }
-        let result = makeDiscordResult(recoveryHint: .retryLater)
-        storeTransitionResult(
-            kind: .execute,
-            transitionId: transitionId,
-            payload: nil,
-            actions: result.outboundActions,
-            recoveryHint: result.recoveryHint
-        )
-        return result
+        // Storing the replay entry may itself fail if every entry is pinned.
+        // Capture the result only after the final state change.
+        storeLedgerResult(key: key, payload: nil, actions: [], recoveryHint: hint)
+        return makeDiscordResult(recoveryHint: hint)
     }
 
     /// Executes Discord's special sole-member-reset initialization transition.
@@ -659,28 +478,7 @@ public actor DaveSessionCoordinator {
     /// fail-closed rather than mistaking a pending local group for one that can
     /// encrypt media.
     private func executeDiscordSoleMemberReset() -> DiscordDaveTransitionResult {
-        if let cached = cachedTransitionResult(kind: .execute, transitionId: 0, payload: nil) {
-            return cached
-        }
-
-        guard pendingEpoch == 1 || soleMemberResetExecuteSeen else {
-            // The sentinel is only valid for initialization. Treat an isolated
-            // ID-zero Execute exactly like other out-of-order gateway events.
-            stageExecuteBeforeMls(0)
-            if activeOutboundRatchet == nil {
-                beginMediaReadinessWait(reason: "Execute Transition 0 arrived before MLS was ready")
-            }
-            let result = makeDiscordResult(recoveryHint: .retryLater)
-            storeTransitionResult(
-                kind: .execute,
-                transitionId: 0,
-                payload: nil,
-                actions: result.outboundActions,
-                recoveryHint: result.recoveryHint
-            )
-            return result
-        }
-
+        transitions.removeStaged(0)
         soleMemberResetExecuteSeen = true
         setMediaReady(false, reason: "sole-member reset executed; no usable ratchet yet")
         // The Epoch-1 Prepare transition is now semantically executed. It is
@@ -689,21 +487,15 @@ public actor DaveSessionCoordinator {
         pendingEpoch = nil
         pendingTransitionId = nil
         pendingProtocolVersion = nil
-        clearMediaReadinessWatchdog()
+        readiness.clear()
         // Keep this patch release source-compatible: the existing pause-media
         // diagnostic already describes the only safe outcome here.
         lastRecoveryAction = .pauseMedia
         lastTransitionTimestamp = Date()
 
-        let result = makeDiscordResult()
-        storeTransitionResult(
-            kind: .execute,
-            transitionId: 0,
-            payload: nil,
-            actions: result.outboundActions,
-            recoveryHint: result.recoveryHint
-        )
-        return result
+        let key = DaveLedgerKey(kind: .execute, transitionId: 0, payload: nil)
+        storeLedgerResult(key: key, payload: nil, actions: [], recoveryHint: .none)
+        return makeDiscordResult()
     }
 
     /// Prepares a Discord DAVE epoch. Epoch `1` creates/recreates an MLS group
@@ -778,7 +570,7 @@ public actor DaveSessionCoordinator {
                 )
                 return makeDiscordResult(actions: [.transitionReady(transitionId)])
             } catch {
-                failClosed(reason: "Prepare Epoch \(epoch) failed: \(error.localizedDescription)")
+                failClosed(error, context: "Prepare Epoch \(epoch)")
                 throw error
             }
         }
@@ -788,10 +580,11 @@ public actor DaveSessionCoordinator {
         // Prepare Epoch. Recreating an epoch-1 group clears old MLS state, but
         // must not discard that authorization signal; the later Welcome/Commit
         // will consume this placeholder and activate immediately.
-        let executeAlreadySeen = stagedTransitions[transitionId]?.executeSeen ?? false
+        let earlyReset = transitions.staged[0]?.executeSeen == true
+        let executeAlreadySeen = transitions.staged[transitionId]?.executeSeen == true
         self.protocolVersion = protocolVersion
         try recreateSessionState()
-        if executeAlreadySeen {
+        if executeAlreadySeen && !earlyReset {
             stageExecuteBeforeMls(transitionId)
         }
 
@@ -801,12 +594,18 @@ public actor DaveSessionCoordinator {
             try appendInitialKeyPackageActionIfAvailable(to: &actions, requireExternalSender: true)
         }
 
-        _ = markDiscordMediaNotReady(
-            reason: "prepare epoch \(epoch)",
-            pendingTransitionId: transitionId,
-            pendingEpoch: epoch,
-            timeout: timeout
-        )
+        if earlyReset {
+            // Execute zero authorizes the sole-member reset even when the
+            // Prepare Epoch carries its own nonzero transition ID.
+            _ = executeDiscordSoleMemberReset()
+        } else {
+            _ = markDiscordMediaNotReady(
+                reason: "prepare epoch \(epoch)",
+                pendingTransitionId: transitionId,
+                pendingEpoch: epoch,
+                timeout: timeout
+            )
+        }
 
         return makeDiscordResult(
             actions: actions,
@@ -868,16 +667,9 @@ public actor DaveSessionCoordinator {
         // later valid Execute can be rejected forever as a false mismatch.
         self.pendingTransitionId = pendingTransitionId
         self.pendingEpoch = pendingEpoch
-        mediaReadinessWatchdogStartedAt = .now
-        mediaReadinessWatchdogStartedDate = Date()
-        mediaReadinessWatchdogTimeout = Self.normalizedWatchdogTimeout(
-            timeout ?? limits.mediaReadinessTimeout
-        )
-        mediaReadinessWatchdogReason = reason
-        mediaReadinessWatchdogExpiry = nil
+        startWatchdog(reason: reason, timeout: timeout)
         lastRecoveryAction = .pauseMedia
         lastTransitionTimestamp = Date()
-        scheduleMediaReadinessWatchdog()
         emit(
             .watchdogStarted,
             outcome: .observed,
@@ -901,7 +693,7 @@ public actor DaveSessionCoordinator {
         // This remains for advanced/manual integrations and passthrough tests,
         // but it must not override a known staged transition. Production voice
         // clients should call `executeDiscordTransition` instead.
-        guard pendingTransitionId == nil, stagedTransitions.isEmpty else {
+        guard pendingTransitionId == nil, transitions.staged.isEmpty else {
             return evaluateMediaReadinessWatchdog()
         }
         setMediaReady(true, reason: reason ?? "host marked media ready")
@@ -909,7 +701,7 @@ public actor DaveSessionCoordinator {
         pendingTransitionId = nil
         lastRecoveryAction = .resumeMedia
         lastTransitionTimestamp = Date()
-        clearMediaReadinessWatchdog()
+        readiness.clear()
         return .inactive
     }
 
@@ -921,26 +713,7 @@ public actor DaveSessionCoordinator {
     ///   omitted, a monotonic clock is used, so the deadline survives system
     ///   clock adjustments and sleep/wake.
     public func evaluateMediaReadinessWatchdog(now: Date? = nil) -> DaveMediaReadinessWatchdogStatus {
-        guard !mediaReady, let startedAt = mediaReadinessWatchdogStartedAt else {
-            return .inactive
-        }
-
-        let elapsed: TimeInterval
-        if let now, let startedDate = mediaReadinessWatchdogStartedDate {
-            elapsed = now.timeIntervalSince(startedDate)
-        } else {
-            elapsed = Self.seconds(ContinuousClock.now - startedAt)
-        }
-
-        let remaining = mediaReadinessWatchdogTimeout - elapsed
-        guard remaining <= 0 else {
-            return .pending(secondsRemaining: remaining)
-        }
-
-        return .timedOut(
-            reason: mediaReadinessWatchdogReason ?? "DAVE media readiness",
-            recoveryHint: .recreateSession
-        )
+        readiness.evaluate(now: now)
     }
 
     /// Encrypts an audio frame specifically for Discord Voice.
@@ -1002,7 +775,7 @@ public actor DaveSessionCoordinator {
     /// MLS roster after the most recently applied transition, as decimal
     /// Discord Snowflakes. Empty until a Welcome or Commit has been applied.
     public func currentRoster() -> [String] {
-        rosterUserIds
+        roster.userIds
     }
 
     /// Roster members the host never listed as recognized.
@@ -1011,13 +784,13 @@ public actor DaveSessionCoordinator {
     /// session did not announce. Treat it as a verification failure worth
     /// surfacing to the user, regardless of the configured policy.
     public func unrecognizedRosterMembers() -> [String] {
-        unrecognizedRosterUserIds
+        roster.unrecognized
     }
 
     /// Signature of a roster member captured from the transition that admitted
     /// them, for hosts that display or pin identity verification data.
     public func rosterMemberSignature(for userId: String) -> Data? {
-        rosterMemberSignatures[userId]
+        roster.signatures[userId]
     }
 
     /// Authenticator for the last MLS epoch.
@@ -1168,7 +941,7 @@ public actor DaveSessionCoordinator {
         try validateDiscordUserIds(recognizedUserIds)
         // Discord supplies the expected participants here as well as with a
         // Welcome; keep the verification baseline current either way.
-        recognizedRosterUserIds = Set(recognizedUserIds)
+        roster.recognized = Set(recognizedUserIds)
         let result: Data?
         let nativeFailure: (source: String, reason: String)?
         if let injectedFailure = nextProposalFailureForTesting {
@@ -1241,55 +1014,21 @@ public actor DaveSessionCoordinator {
             pendingEpoch: pendingEpoch,
             pendingTransitionId: pendingTransitionId,
             activeTransitionId: activeTransitionId,
-            pendingTransitionIds: stagedTransitionOrder,
+            pendingTransitionIds: transitions.stagedIDs,
             externalSenderState: externalSenderState,
             lastRecoveryAction: lastRecoveryAction,
             hasIssuedInitialKeyPackage: hasIssuedInitialKeyPackage,
             hasSentInitialKeyPackage: hasSentInitialKeyPackage,
-            pendingOutboundActionCount: pendingOutboundActionOrder.count,
-            rosterMemberCount: rosterUserIds.count,
-            unrecognizedRosterMemberCount: unrecognizedRosterUserIds.count,
+            pendingOutboundActionCount: outbox.ids.count,
+            rosterMemberCount: roster.userIds.count,
+            unrecognizedRosterMemberCount: roster.unrecognized.count,
             evictedTransitionCount: evictedTransitionCount,
-            watchdog: watchdogDiagnostics(),
+            watchdog: readiness.diagnostics,
             limits: limits,
-            stagedTransitionCount: stagedTransitions.count,
-            lastFailure: lastFailureReport,
-            recentEvents: traceEvents
+            stagedTransitionCount: transitions.staged.count,
+            lastFailure: recorder.lastFailure,
+            recentEvents: recorder.events
         )
-    }
-
-    /// Serializable snapshot of the media-readiness watchdog, including the
-    /// context a host needs to explain why media is paused.
-    private func watchdogDiagnostics() -> DaveWatchdogDiagnostics {
-        switch evaluateMediaReadinessWatchdog() {
-        case .inactive:
-            // Failing closed clears the active wait, but the snapshot should
-            // still explain why media was revoked.
-            guard let expiry = mediaReadinessWatchdogExpiry else { return .inactive }
-            return DaveWatchdogDiagnostics(
-                state: .timedOut,
-                reason: expiry.reason,
-                secondsRemaining: 0,
-                recoveryHint: expiry.recoveryHint
-            )
-        case .pending(let secondsRemaining):
-            return DaveWatchdogDiagnostics(
-                state: .pending,
-                reason: mediaReadinessWatchdogReason,
-                startedAt: mediaReadinessWatchdogStartedDate,
-                timeout: mediaReadinessWatchdogTimeout,
-                secondsRemaining: secondsRemaining
-            )
-        case .timedOut(let reason, let recoveryHint):
-            return DaveWatchdogDiagnostics(
-                state: .timedOut,
-                reason: reason,
-                startedAt: mediaReadinessWatchdogStartedDate,
-                timeout: mediaReadinessWatchdogTimeout,
-                secondsRemaining: 0,
-                recoveryHint: recoveryHint
-            )
-        }
     }
 
     /// Consumes a DAVE/MLS gateway event through the coordinator-owned,
@@ -1301,44 +1040,41 @@ public actor DaveSessionCoordinator {
     @discardableResult
     public func consumeDiscordGatewayEvent(_ event: DiscordDaveGatewayEvent) throws -> DiscordDaveGatewayResult {
         let result: DiscordDaveTransitionResult
-        let key: String
-
+        let key: DaveLedgerKey
 
         switch event {
         case .externalSender(let sender):
-            key = ledgerKey(kind: .externalSender, transitionId: nil, payload: sender)
-            if let cached = cachedLedgerResult(for: key, kind: .externalSender, transitionId: nil, payload: sender) {
+            try validateMlsPayload(sender, kind: "external sender")
+            key = DaveLedgerKey(kind: .externalSender, transitionId: nil, payload: sender)
+            if let cached = cachedLedgerResult(for: key, payload: sender) {
                 return makeGatewayResult(for: key, fallback: cached)
             }
             try ensureTransitionLedgerCapacity(for: key)
             result = try registerDiscordExternalSender(sender)
             storeLedgerResult(
                 key: key,
-                kind: .externalSender,
-                transitionId: nil,
                 payload: sender,
                 actions: result.outboundActions,
                 recoveryHint: result.recoveryHint
             )
 
         case .proposals(let proposals, let recognizedUserIds):
-            key = ledgerKey(kind: .proposals, transitionId: nil, payload: proposals)
-            if let cached = cachedLedgerResult(for: key, kind: .proposals, transitionId: nil, payload: proposals) {
+            try validateMlsPayload(proposals, kind: "proposals")
+            key = DaveLedgerKey(kind: .proposals, transitionId: nil, payload: proposals)
+            if let cached = cachedLedgerResult(for: key, payload: proposals) {
                 return makeGatewayResult(for: key, fallback: cached)
             }
             try ensureTransitionLedgerCapacity(for: key)
             result = try processDiscordProposalsForOutbound(proposals, recognizedUserIds: recognizedUserIds)
             storeLedgerResult(
                 key: key,
-                kind: .proposals,
-                transitionId: nil,
                 payload: proposals,
                 actions: result.outboundActions,
                 recoveryHint: result.recoveryHint
             )
 
         case .welcome(let welcome, let transitionId, let recognizedUserIds):
-            key = ledgerKey(kind: .welcome, transitionId: transitionId, payload: welcome)
+            key = DaveLedgerKey(kind: .welcome, transitionId: transitionId, payload: welcome)
             result = try processDiscordWelcomeForOutbound(
                 welcome,
                 transitionId: transitionId,
@@ -1348,11 +1084,9 @@ public actor DaveSessionCoordinator {
             // clears its normal high-level ledger entry. Reinsert the emitted
             // recovery action here so a gateway replay reuses the same outbox
             // envelope instead of re-running native MLS recovery.
-            if transitionLedger[key] == nil {
+            if transitions.ledger[key] == nil {
                 storeLedgerResult(
                     key: key,
-                    kind: .welcome,
-                    transitionId: transitionId,
                     payload: welcome,
                     actions: result.outboundActions,
                     recoveryHint: result.recoveryHint
@@ -1360,13 +1094,11 @@ public actor DaveSessionCoordinator {
             }
 
         case .commit(let commit, let transitionId):
-            key = ledgerKey(kind: .commit, transitionId: transitionId, payload: commit)
+            key = DaveLedgerKey(kind: .commit, transitionId: transitionId, payload: commit)
             result = try processDiscordCommitForOutbound(commit, transitionId: transitionId)
-            if transitionLedger[key] == nil {
+            if transitions.ledger[key] == nil {
                 storeLedgerResult(
                     key: key,
-                    kind: .commit,
-                    transitionId: transitionId,
                     payload: commit,
                     actions: result.outboundActions,
                     recoveryHint: result.recoveryHint
@@ -1374,24 +1106,24 @@ public actor DaveSessionCoordinator {
             }
 
         case .executeTransition(let transitionId):
-            key = ledgerKey(kind: .execute, transitionId: transitionId, payload: nil)
+            key = DaveLedgerKey(kind: .execute, transitionId: transitionId, payload: nil)
             result = executeDiscordTransition(transitionId)
 
         case .prepareEpoch(let protocolVersion, let epoch, let transitionId):
-            key = ledgerKey(
+            key = DaveLedgerKey(
                 kind: .prepareEpoch,
                 transitionId: transitionId,
                 payload: Data("\(protocolVersion):\(epoch)".utf8)
             )
             if let cached = cachedLedgerResult(
                 for: key,
-                kind: .prepareEpoch,
-                transitionId: transitionId,
                 payload: Data("\(protocolVersion):\(epoch)".utf8)
             ) {
                 return makeGatewayResult(for: key, fallback: cached)
             }
-            try ensureTransitionLedgerCapacity(for: key)
+            // Epoch one replaces the ledger, so the old generation does
+            // not have to make room for its replacement.
+            if epoch != 1 { try ensureTransitionLedgerCapacity(for: key) }
             result = try prepareDiscordEpoch(
                 protocolVersion: protocolVersion,
                 epoch: epoch,
@@ -1399,8 +1131,6 @@ public actor DaveSessionCoordinator {
             )
             storeLedgerResult(
                 key: key,
-                kind: .prepareEpoch,
-                transitionId: transitionId,
                 payload: Data("\(protocolVersion):\(epoch)".utf8),
                 actions: result.outboundActions,
                 recoveryHint: result.recoveryHint
@@ -1412,16 +1142,13 @@ public actor DaveSessionCoordinator {
 
     /// Returns undelivered gateway actions in deterministic send order.
     public func pendingDiscordGatewayActions() -> [DiscordDaveOutboundActionEnvelope] {
-        pendingOutboundActionOrder.compactMap { id in
-            pendingOutboundActions[id].map { DiscordDaveOutboundActionEnvelope(id: id, action: $0) }
-        }
+        outbox.envelopes(for: outbox.ids)
     }
 
     /// Acknowledges that one outbox action was successfully written to the
     /// voice gateway. Unknown/previously acknowledged IDs are harmless no-ops.
     public func acknowledgeDiscordGatewayAction(_ id: UUID) {
-        guard let action = pendingOutboundActions.removeValue(forKey: id) else { return }
-        pendingOutboundActionOrder.removeAll { $0 == id }
+        guard let action = outbox.acknowledge(id) else { return }
         if case .mlsKeyPackage = action {
             hasSentInitialKeyPackage = true
         }
@@ -1450,10 +1177,10 @@ public actor DaveSessionCoordinator {
             hasEncryptor: encryptor != nil,
             hasActiveOutboundRatchet: activeOutboundRatchet != nil,
             handshakeState: handshakeState,
-            ledgerEntryCount: transitionLedger.count,
-            stagedTransitionCount: stagedTransitions.count,
-            stagedTransitionOrderCount: stagedTransitionOrder.count,
-            pendingOutboundActionCount: pendingOutboundActions.count,
+            ledgerEntryCount: transitions.ledger.count,
+            stagedTransitionCount: transitions.staged.count,
+            stagedTransitionOrderCount: transitions.stagedIDs.count,
+            pendingOutboundActionCount: outbox.ids.count,
             decryptorCount: decryptors.count
         )
     }
@@ -1461,7 +1188,7 @@ public actor DaveSessionCoordinator {
     /// Test-only accessor for the recognized-participant baseline that roster
     /// verification compares against.
     internal func setRecognizedRosterForTesting(_ userIds: [String]) {
-        recognizedRosterUserIds = Set(userIds)
+        roster.recognized = Set(userIds)
     }
 
     /// Makes the next proposal call behave like a synchronous native MLS
@@ -1530,30 +1257,18 @@ public actor DaveSessionCoordinator {
             max(1, bufferSize ?? limits.diagnosticEventBufferSize),
             DaveCoordinatorLimits.maximumDiagnosticEventBufferSize
         )
-        let id = UUID()
-        return AsyncStream(
-            DaveDiagnosticEvent.self,
-            bufferingPolicy: .bufferingNewest(capacity)
-        ) { continuation in
-            // Captures the broadcaster, not the actor: a consumer that is
-            // cancelled while the coordinator is deallocating must still be
-            // able to unregister itself.
-            continuation.onTermination = { [eventBroadcaster] _ in
-                eventBroadcaster.remove(id)
-            }
-            eventBroadcaster.add(id, continuation)
-        }
+        return recorder.stream(capacity: capacity)
     }
 
     /// Ends every live stream. Subscribers see normal termination.
     public func finishDiagnosticEventStreams() {
-        eventBroadcaster.finishAll()
+        recorder.broadcaster.finishAll()
     }
 
     /// Live subscriber count. Exposed for tests asserting that terminated
     /// subscribers are released rather than yielded to forever.
     internal func activeDiagnosticSubscriberCount() -> Int {
-        eventBroadcaster.count
+        recorder.broadcaster.count
     }
 
     /// Records one state-machine event: appends it to the bounded trace and
@@ -1573,42 +1288,30 @@ public actor DaveSessionCoordinator {
         detail: String? = nil,
         failure: DaveFailureReport? = nil
     ) -> DaveDiagnosticEvent {
-        diagnosticEventSequence &+= 1
-        let event = DaveDiagnosticEvent(
-            id: diagnosticEventSequence,
-            sessionGeneration: sessionGeneration,
-            kind: kind,
-            outcome: outcome,
-            transitionId: transitionId,
-            mediaReady: mediaReady,
-            recoveryHint: recoveryHint,
-            payloadByteCount: payloadByteCount,
-            emittedOutboundActionIds: emittedOutboundActionIds,
-            pendingOutboundActionIds: pendingOutboundActionOrder,
-            acknowledgedOutboundActionId: acknowledgedOutboundActionId,
-            detail: detail,
-            failure: failure
-        )
-
-        if limits.traceEventCapacity > 0 {
-            traceEvents.append(event)
-            if traceEvents.count > limits.traceEventCapacity {
-                traceEvents.removeFirst(traceEvents.count - limits.traceEventCapacity)
-            }
+        recorder.record(capacity: limits.traceEventCapacity) { sequence in
+            DaveDiagnosticEvent(
+                id: sequence,
+                sessionGeneration: sessionGeneration,
+                kind: kind,
+                outcome: outcome,
+                transitionId: transitionId,
+                mediaReady: mediaReady,
+                recoveryHint: recoveryHint,
+                payloadByteCount: payloadByteCount,
+                emittedOutboundActionIds: emittedOutboundActionIds,
+                pendingOutboundActionIds: outbox.ids,
+                acknowledgedOutboundActionId: acknowledgedOutboundActionId,
+                detail: detail,
+                failure: failure
+            )
         }
-
-        eventBroadcaster.yield(event)
-        return event
     }
 
     /// Single choke point for media readiness, so every change is observable
     /// and no path can silently enable or revoke media.
     private func setMediaReady(_ ready: Bool, reason: String) {
-        guard mediaReady != ready else {
-            mediaReady = ready
-            return
-        }
-        mediaReady = ready
+        guard mediaReady != ready else { return }
+        readiness.isReady = ready
         emit(.mediaReadinessChanged, outcome: .observed, detail: reason)
     }
 
@@ -1642,9 +1345,10 @@ public actor DaveSessionCoordinator {
             }
             // Receivers prepare the new ratchets before Execute; the native
             // transition API retains prior receive context for in-flight media.
-            try validateRosterCount(welcomeResult.rosterMemberIds.count)
-            recognizedRosterUserIds = Set(recognizedUserIds)
-            try applyRoster(welcomeResult.rosterMemberIds) {
+            let members = welcomeResult.rosterMemberIds
+            try validateRosterCount(members.count)
+            roster.recognized = Set(recognizedUserIds)
+            try applyRoster(members) {
                 welcomeResult.getRosterMemberSignature(rosterId: $0)
             }
             synchronizeDecryptorsForCurrentRoster()
@@ -1656,7 +1360,7 @@ public actor DaveSessionCoordinator {
                 .welcomeProcessed,
                 outcome: .applied,
                 payloadByteCount: welcomeData.count,
-                detail: "roster \(welcomeResult.rosterMemberIds.count)"
+                detail: "roster \(members.count)"
             )
             return ProcessedMlsTransition(kind: .welcome, didApply: true, outboundRatchet: ratchet)
 
@@ -1696,7 +1400,7 @@ public actor DaveSessionCoordinator {
                 .commitProcessed,
                 outcome: .applied,
                 payloadByteCount: commitData.count,
-                detail: "roster \(commitResult.rosterMemberIds.count)"
+                detail: "roster \(roster.userIds.count)"
             )
             return ProcessedMlsTransition(kind: .commit, didApply: true, outboundRatchet: ratchet)
         }
@@ -1707,73 +1411,45 @@ public actor DaveSessionCoordinator {
     private func stageOutboundTransition(
         id: UInt64,
         ratchet: DaveKeyRatchet,
-        source: TransitionKind,
+        source: DaveTransitionKind,
         protocolVersion: UInt16
     ) throws -> Bool {
-        let executeSeen = stagedTransitions[id]?.executeSeen ?? false
-        if let existing = stagedTransitions[id], existing.outboundRatchet != nil {
+        let existing = transitions.staged[id]
+        if let existing, existing.outboundRatchet != nil {
             guard existing.source == source, existing.protocolVersion == protocolVersion else {
-                failClosed(
-                    reason: "Conflicting staged transition \(id)",
-                    code: .transitionConflict,
-                    origin: .wrapper
-                )
                 throw DaveError.transitionConflict(transitionId: id)
             }
             return existing.executeSeen
         }
-
-        if !stagedTransitionOrder.contains(id) {
-            // Staged transitions are a *window* on to what Discord may execute
-            // next, not a permanent record. A long call legitimately produces
-            // more transitions than the window holds, so age the oldest out
-            // rather than killing a healthy session at an arbitrary count.
-            evictStagedTransitions(reserving: 1)
-        }
-
-        stagedTransitions[id] = StagedTransition(
-            transitionId: id,
-            outboundRatchet: ratchet,
-            protocolVersion: protocolVersion,
-            source: source,
-            executeSeen: executeSeen
-        )
-        if !stagedTransitionOrder.contains(id) {
-            stagedTransitionOrder.append(id)
-            trimStagedTransitionsIfNeeded()
-        }
-        refreshPendingTransitionID()
+        let executeSeen = existing?.executeSeen ?? false
+        stage(.init(
+            outboundRatchet: ratchet, protocolVersion: protocolVersion,
+            source: source, executeSeen: executeSeen
+        ), id: id)
         lastRecoveryAction = .stageTransition
-        lastTransitionTimestamp = Date()
         emit(.transitionStaged, outcome: .staged, transitionId: id, detail: source.rawValue)
         return executeSeen
     }
 
-    /// Records a premature Execute without inventing a ratchet. The matching
-    /// commit/welcome replaces this placeholder and activates immediately.
-    private func stageExecuteBeforeMls(_ transitionId: UInt64) {
-        if var existing = stagedTransitions[transitionId] {
-            existing.executeSeen = true
-            stagedTransitions[transitionId] = existing
-        } else {
-            evictStagedTransitions(reserving: 1)
-            stagedTransitions[transitionId] = StagedTransition(
-                transitionId: transitionId,
-                outboundRatchet: nil,
-                protocolVersion: pendingProtocolVersion ?? protocolVersion,
-                source: .execute,
-                executeSeen: true
-            )
-            stagedTransitionOrder.append(transitionId)
-            trimStagedTransitionsIfNeeded()
+    private func stageExecuteBeforeMls(_ id: UInt64) {
+        stage(.init(
+            outboundRatchet: nil, protocolVersion: pendingProtocolVersion ?? protocolVersion,
+            source: .execute, executeSeen: true
+        ), id: id)
+    }
+
+    private func stage(_ value: DaveTransitionStore.Staged, id: UInt64) {
+        if let evicted = transitions.stage(value, id: id, limit: limits.maximumTrackedTransitions) {
+            evictedTransitionCount &+= 1
+            emit(.stateEvicted, outcome: .observed, transitionId: evicted, detail: "staged transition aged out")
         }
-        refreshPendingTransitionID()
+        pendingTransitionId = transitions.stagedIDs.first
         lastTransitionTimestamp = Date()
     }
 
     @discardableResult
     private func activateStagedTransition(_ transitionId: UInt64, reason: String) -> Bool {
-        guard let staged = stagedTransitions[transitionId], let ratchet = staged.outboundRatchet else {
+        guard let staged = transitions.staged[transitionId], let ratchet = staged.outboundRatchet else {
             return false
         }
         guard let encryptor else {
@@ -1800,12 +1476,10 @@ public actor DaveSessionCoordinator {
             pendingProtocolVersion = nil
         }
         pendingEpoch = nil
-        stagedTransitions[transitionId] = nil
-        stagedTransitionOrder.removeAll { $0 == transitionId }
-        refreshPendingTransitionID()
+        transitions.markActivated(transitionId)
+        pendingTransitionId = transitions.stagedIDs.first
         setMediaReady(true, reason: reason)
-        clearMediaReadinessWatchdog()
-        markExecuteTransitionActivated(transitionId)
+        readiness.clear()
         lastRecoveryAction = .activateTransition
         lastTransitionTimestamp = Date()
         emit(.transitionActivated, outcome: .activated, transitionId: transitionId, detail: reason)
@@ -1837,316 +1511,79 @@ public actor DaveSessionCoordinator {
         lastTransitionTimestamp = Date()
     }
 
-    private func refreshPendingTransitionID() {
-        pendingTransitionId = stagedTransitionOrder.first
-    }
-
-    private func trimStagedTransitionsIfNeeded() {
-        evictStagedTransitions(reserving: 0)
-        refreshPendingTransitionID()
-    }
-
-    /// Drops the oldest staged transitions so that `reserving` more can be
-    /// added inside `maximumTrackedTransitions`.
-    ///
-    /// Discord executes transitions in order, so the oldest staged entry is the
-    /// one least likely to still be executed. Dropping it degrades gracefully:
-    /// if its Execute does arrive later it is treated as an Execute-before-MLS
-    /// signal, media stays paused, and the readiness watchdog still guards the
-    /// session. That is strictly better than the previous behavior, which
-    /// failed the whole voice session closed once the window filled up.
-    private func evictStagedTransitions(reserving additional: Int) {
-        var overflow = stagedTransitionOrder.count + additional - limits.maximumTrackedTransitions
-        guard overflow > 0 else { return }
-
-        var survivors: [UInt64] = []
-        survivors.reserveCapacity(stagedTransitionOrder.count)
-        for id in stagedTransitionOrder {
-            guard stagedTransitions[id] != nil else { continue }
-            if overflow > 0 {
-                stagedTransitions[id] = nil
-                overflow -= 1
-                evictedTransitionCount &+= 1
-                emit(.stateEvicted, outcome: .observed, transitionId: id, detail: "staged transition aged out")
-                continue
-            }
-            survivors.append(id)
-        }
-        stagedTransitionOrder = survivors
-        refreshPendingTransitionID()
-    }
-
-    private func payloadDigest(_ payload: Data?) -> Data? {
-        payload.map { Data(SHA256.hash(data: $0)) }
-    }
-
-    private func ledgerKey(
-        kind: TransitionKind,
-        transitionId: UInt64?,
-        payload: Data?,
-        discriminator: String? = nil
-    ) -> String {
-        let id = transitionId.map(String.init) ?? "-"
-        let digest = payloadDigest(payload)?.base64EncodedString() ?? "-"
-        // Transition IDs identify a single MLS state change. Keep their ledger
-        // key independent of bytes so same-ID/different-payload is detected as
-        // a fail-closed conflict rather than treated as a second transition.
-        if transitionId != nil {
-            return "\(discriminator ?? kind.rawValue):\(id)"
-        }
-        return "\(discriminator ?? kind.rawValue):\(digest)"
-    }
-
-    private func cachedTransitionResult(
-        kind: TransitionKind,
-        transitionId: UInt64,
-        payload: Data?
-    ) -> DiscordDaveTransitionResult? {
-        let key = ledgerKey(kind: kind, transitionId: transitionId, payload: payload)
-        guard let entry = transitionLedger[key] else { return nil }
-        guard entry.payloadDigest == payloadDigest(payload) else {
+    private func cachedLedgerResult(for key: DaveLedgerKey, payload: Data?) -> DiscordDaveTransitionResult? {
+        guard let entry = transitions.ledger[key] else { return nil }
+        guard entry.payloadDigest == DaveLedgerKey.digest(payload) else {
             failClosed(
-                reason: "Conflicting payload for transition \(transitionId)",
-                code: .transitionConflict,
-                origin: .wrapper
+                reason: "Conflicting replay ledger entry for \(key.kind.rawValue)",
+                code: .transitionConflict, origin: .wrapper
             )
             return makeDiscordResult(recoveryHint: .recreateSession)
         }
         emit(
-            .gatewayEventReceived,
-            outcome: .replayed,
-            transitionId: transitionId,
-            recoveryHint: entry.recoveryHint,
-            payloadByteCount: payload?.count,
-            detail: kind.rawValue
+            .gatewayEventReceived, outcome: .replayed, transitionId: key.transitionId,
+            recoveryHint: entry.recoveryHint, payloadByteCount: payload?.count, detail: key.kind.rawValue
         )
         return makeDiscordResult(actions: entry.actions, recoveryHint: entry.recoveryHint)
     }
 
-    private func cachedLedgerResult(
-        for key: String,
-        kind: TransitionKind,
-        transitionId: UInt64?,
-        payload: Data?
-    ) -> DiscordDaveTransitionResult? {
-        guard let entry = transitionLedger[key] else { return nil }
-        guard entry.kind == kind,
-              entry.transitionId == transitionId,
-              entry.payloadDigest == payloadDigest(payload) else {
-            failClosed(
-                reason: "Conflicting replay ledger entry for \(kind.rawValue)",
-                code: .transitionConflict,
-                origin: .wrapper
-            )
-            return makeDiscordResult(recoveryHint: .recreateSession)
+    private func ensureTransitionLedgerCapacity(for key: DaveLedgerKey) throws {
+        guard transitions.ledger[key] == nil else { return }
+        let limit = limits.maximumTrackedTransitions
+        if let evicted = transitions.evictIfNeeded(for: key, limit: limit, activeID: activeTransitionId, outbox: outbox) {
+            evictedTransitionCount &+= 1
+            emit(.stateEvicted, outcome: .observed, transitionId: evicted.transitionId, detail: "replay ledger entry aged out")
         }
-        emit(
-            .gatewayEventReceived,
-            outcome: .replayed,
-            transitionId: transitionId,
-            recoveryHint: entry.recoveryHint,
-            payloadByteCount: payload?.count,
-            detail: kind.rawValue
-        )
-        return makeDiscordResult(actions: entry.actions, recoveryHint: entry.recoveryHint)
-    }
-
-    /// A transition ID represents one MLS update. Welcome and Commit are
-    /// mutually exclusive payload types for that update; accepting both under
-    /// the same ID would let a replay advance native state twice.
-    private func validateMlsTransitionIdentity(
-        kind: TransitionKind,
-        transitionId: UInt64,
-        payload: Data
-    ) throws {
-        guard let existing = transitionLedger.values.first(where: {
-            $0.transitionId == transitionId && ($0.kind == .welcome || $0.kind == .commit)
-        }) else {
-            return
-        }
-
-        guard existing.kind == kind, existing.payloadDigest == payloadDigest(payload) else {
-            failClosed(
-                reason: "Conflicting MLS transition identity \(transitionId)",
-                code: .transitionConflict,
-                origin: .wrapper
-            )
-            throw DaveError.transitionConflict(transitionId: transitionId)
-        }
-    }
-
-    private func ensureTransitionLedgerCapacity(for key: String) throws {
-        guard transitionLedger[key] == nil else { return }
-        evictTransitionLedgerEntries(reserving: 1)
-        guard transitionLedger.count < limits.maximumTrackedTransitions else {
-            // Every entry is still pinned (unacknowledged outbound actions, or
-            // the live transition). That is a stalled host, not a long call.
+        guard transitions.ledger.count < limit else {
             failClosed(
                 reason: "Exceeded the configured transition replay-ledger limit",
                 code: .resourceLimitExceeded,
                 origin: .wrapper
             )
-            throw DaveError.payloadTooLarge(
-                kind: "transition replay ledger",
-                maximum: limits.maximumTrackedTransitions,
-                actual: transitionLedger.count + 1
-            )
+            throw DaveError.sessionFailed
         }
-    }
-
-    /// Drops the oldest evictable replay-ledger entries so that `reserving`
-    /// more can be stored inside `maximumTrackedTransitions`.
-    ///
-    /// The ledger exists to make a gateway resume idempotent, which only
-    /// matters for recent events: a replay of something dozens of transitions
-    /// old is not something Discord does. Entries are therefore aged out
-    /// oldest-first, except for those that must not be forgotten yet:
-    ///
-    /// - entries whose outbound actions the host has not acknowledged, because
-    ///   it may still retry those exact bytes; and
-    /// - entries for the transition currently encrypting media, or for one
-    ///   still staged, because those are live state rather than history.
-    ///
-    /// Without this, a call simply accumulated entries until it hit the bound
-    /// and failed closed — roughly thirty membership changes, since each
-    /// transition stores both its commit/welcome and its execute.
-    private func evictTransitionLedgerEntries(reserving additional: Int) {
-        var overflow = transitionLedger.count + additional - limits.maximumTrackedTransitions
-        guard overflow > 0 else { return }
-
-        var survivors: [String] = []
-        survivors.reserveCapacity(transitionLedgerOrder.count)
-        for key in transitionLedgerOrder {
-            guard let entry = transitionLedger[key] else { continue }
-            if overflow > 0, !isLedgerEntryPinned(entry) {
-                transitionLedger[key] = nil
-                overflow -= 1
-                evictedTransitionCount &+= 1
-                emit(
-                    .stateEvicted,
-                    outcome: .observed,
-                    transitionId: entry.transitionId,
-                    detail: "replay ledger entry aged out"
-                )
-                continue
-            }
-            survivors.append(key)
-        }
-        transitionLedgerOrder = survivors
-    }
-
-    /// Whether a ledger entry is still live state rather than replay history.
-    private func isLedgerEntryPinned(_ entry: TransitionLedgerEntry) -> Bool {
-        if entry.outboundActionIDs.contains(where: { pendingOutboundActions[$0] != nil }) {
-            return true
-        }
-        guard let transitionId = entry.transitionId else { return false }
-        return transitionId == activeTransitionId || stagedTransitions[transitionId] != nil
-    }
-
-    private func markExecuteTransitionActivated(_ transitionId: UInt64) {
-        let key = ledgerKey(kind: .execute, transitionId: transitionId, payload: nil)
-        guard let entry = transitionLedger[key] else { return }
-        transitionLedger[key] = TransitionLedgerEntry(
-            kind: entry.kind,
-            transitionId: entry.transitionId,
-            payloadDigest: entry.payloadDigest,
-            actions: entry.actions,
-            recoveryHint: .none,
-            outboundActionIDs: entry.outboundActionIDs
-        )
-    }
-
-    private func storeTransitionResult(
-        kind: TransitionKind,
-        transitionId: UInt64,
-        payload: Data?,
-        actions: [DiscordDaveOutboundAction],
-        recoveryHint: DaveRecoveryHint
-    ) {
-        let key = ledgerKey(kind: kind, transitionId: transitionId, payload: payload)
-        storeLedgerResult(
-            key: key,
-            kind: kind,
-            transitionId: transitionId,
-            payload: payload,
-            actions: actions,
-            recoveryHint: recoveryHint
-        )
     }
 
     private func storeLedgerResult(
-        key: String,
-        kind: TransitionKind,
-        transitionId: UInt64?,
-        payload: Data?,
-        actions: [DiscordDaveOutboundAction],
-        recoveryHint: DaveRecoveryHint
+        key: DaveLedgerKey, payload: Data?, actions: [DiscordDaveOutboundAction], recoveryHint: DaveRecoveryHint
     ) {
-        if transitionLedger[key] == nil {
-            evictTransitionLedgerEntries(reserving: 1)
-            guard transitionLedger.count < limits.maximumTrackedTransitions else {
-                failClosed(
-                    reason: "Exceeded the configured transition replay-ledger limit",
-                    code: .resourceLimitExceeded,
-                    origin: .wrapper
-                )
-                return
-            }
-            transitionLedgerOrder.append(key)
-        }
-        let existingActionIDs = transitionLedger[key]?.outboundActionIDs ?? []
-        transitionLedger[key] = TransitionLedgerEntry(
-            kind: kind,
-            transitionId: transitionId,
-            payloadDigest: payloadDigest(payload),
-            actions: actions,
-            recoveryHint: recoveryHint,
-            outboundActionIDs: existingActionIDs
-        )
+        guard handshakeState != .failed else { return }
+        // Execute is nonthrowing. A reservation failure has already revoked
+        // the session, which result construction reports to the host.
+        do { try ensureTransitionLedgerCapacity(for: key) } catch { return }
+        transitions.store(.init(
+            payloadDigest: DaveLedgerKey.digest(payload), actions: actions, recoveryHint: recoveryHint,
+            outboundActionIDs: transitions.ledger[key]?.outboundActionIDs ?? []
+        ), for: key)
     }
 
     private func makeGatewayResult(
-        for key: String,
+        for key: DaveLedgerKey,
         fallback: DiscordDaveTransitionResult
     ) -> DiscordDaveGatewayResult {
-        var actionIDs = transitionLedger[key]?.outboundActionIDs ?? []
-        if actionIDs.isEmpty, !fallback.outboundActions.isEmpty {
-            for action in fallback.outboundActions {
-                guard pendingOutboundActionOrder.count < limits.maximumPendingOutboundActions else {
-                    failClosed(
-                        reason: "Exceeded the configured outbound-action limit",
-                        code: .resourceLimitExceeded,
-                        origin: .wrapper
-                    )
-                    break
-                }
-                let id = UUID()
-                pendingOutboundActions[id] = action
-                pendingOutboundActionOrder.append(id)
-                actionIDs.append(id)
-            }
-            if var entry = transitionLedger[key] {
-                entry.outboundActionIDs = actionIDs
-                transitionLedger[key] = entry
-            }
-            if !actionIDs.isEmpty {
+        var actionIDs = transitions.ledger[key]?.outboundActionIDs ?? []
+        if handshakeState != .failed, actionIDs.isEmpty, !fallback.outboundActions.isEmpty {
+            if let ids = outbox.enqueue(fallback.outboundActions, limit: limits.maximumPendingOutboundActions) {
+                actionIDs = ids
+                transitions.attach(ids, to: key)
                 lastRecoveryAction = .queueOutboundAction
                 lastTransitionTimestamp = Date()
-                emit(.outboundActionQueued, outcome: .observed, emittedOutboundActionIds: actionIDs)
+                emit(.outboundActionQueued, outcome: .observed, emittedOutboundActionIds: ids)
+            } else {
+                failClosed(
+                    reason: "Exceeded the configured outbound-action limit",
+                    code: .resourceLimitExceeded, origin: .wrapper
+                )
             }
         }
-
-        let envelopes = actionIDs.compactMap { id in
-            pendingOutboundActions[id].map { DiscordDaveOutboundActionEnvelope(id: id, action: $0) }
-        }
+        let envelopes = outbox.envelopes(for: actionIDs)
         return DiscordDaveGatewayResult(
             pendingActions: envelopes,
             mediaReady: mediaReady,
-            recoveryHint: fallback.recoveryHint,
+            recoveryHint: handshakeState == .failed ? .recreateSession : fallback.recoveryHint,
             diagnostics: getDiagnostics(),
-            rosterUserIds: rosterUserIds,
-            unrecognizedRosterUserIds: unrecognizedRosterUserIds
+            rosterUserIds: roster.userIds,
+            unrecognizedRosterUserIds: roster.unrecognized
         )
     }
 
@@ -2208,17 +1645,7 @@ public actor DaveSessionCoordinator {
         _ rosterMemberIds: [UInt64],
         signature: @Sendable (UInt64) -> Data?
     ) throws {
-        rosterUserIds = rosterMemberIds.map(String.init)
-
-        var signatures: [String: Data] = [:]
-        signatures.reserveCapacity(rosterMemberIds.count)
-        for memberId in rosterMemberIds {
-            if let signature = signature(memberId) {
-                signatures[String(memberId)] = signature
-            }
-        }
-        rosterMemberSignatures = signatures
-
+        roster.replace(rosterMemberIds, signature: signature)
         try verifyCurrentRoster()
     }
 
@@ -2228,54 +1655,21 @@ public actor DaveSessionCoordinator {
         _ changedMemberIds: [UInt64],
         signature: @Sendable (UInt64) -> Data?
     ) throws {
-        var members = Set(rosterUserIds)
-        var signatures = rosterMemberSignatures
-
-        for memberId in changedMemberIds {
-            let userId = String(memberId)
-            if let memberSignature = signature(memberId) {
-                members.insert(userId)
-                signatures[userId] = memberSignature
-            } else {
-                members.remove(userId)
-                signatures[userId] = nil
-            }
-        }
-
-        try validateRosterCount(members.count)
-        rosterUserIds = members.sorted {
-            (UInt64($0) ?? 0) < (UInt64($1) ?? 0)
-        }
-        rosterMemberSignatures = signatures
+        try roster.applyDelta(changedMemberIds, limit: limits.maximumRosterMembers, signature: signature)
         try verifyCurrentRoster()
     }
 
     private func verifyCurrentRoster() throws {
-        guard !recognizedRosterUserIds.isEmpty else {
-            unrecognizedRosterUserIds = []
-            return
+        defer {
+            if !roster.recognized.isEmpty {
+                let count = roster.unrecognized.count
+                let rejected = count > 0 && limits.unrecognizedRosterMemberPolicy == .failClosed
+                let detail = count == 0 ? "\(roster.userIds.count) members, all recognized"
+                    : "\(count) unrecognized of \(roster.userIds.count)"
+                emit(.rosterApplied, outcome: rejected ? .rejected : .applied, detail: detail)
+            }
         }
-
-        // The local client is always a legitimate member of its own group,
-        // whether or not it appears in the list Discord supplied.
-        var expected = recognizedRosterUserIds
-        if let selfUserId {
-            expected.insert(selfUserId)
-        }
-        unrecognizedRosterUserIds = rosterUserIds.filter { !expected.contains($0) }
-
-        guard !unrecognizedRosterUserIds.isEmpty else {
-            emit(.rosterApplied, outcome: .applied, detail: "\(rosterUserIds.count) members, all recognized")
-            return
-        }
-        emit(
-            .rosterApplied,
-            outcome: limits.unrecognizedRosterMemberPolicy == .failClosed ? .rejected : .applied,
-            detail: "\(unrecognizedRosterUserIds.count) unrecognized of \(rosterUserIds.count)"
-        )
-        if limits.unrecognizedRosterMemberPolicy == .failClosed {
-            throw DaveError.unrecognizedRosterMembers(userIds: unrecognizedRosterUserIds)
-        }
+        try roster.verify(selfUserId: selfUserId, policy: limits.unrecognizedRosterMemberPolicy)
     }
 
     /// Brings per-user decryptors in step with the roster after an applied
@@ -2284,22 +1678,7 @@ public actor DaveSessionCoordinator {
     /// lazily on their first decrypted frame.
     private func synchronizeDecryptorsForCurrentRoster() {
         guard let session else { return }
-
-        let rosterUserIds = Set(rosterUserIds)
-        for userId in Array(decryptors.keys) {
-            guard let decryptor = decryptors[userId] else { continue }
-            guard rosterUserIds.contains(userId) else {
-                decryptors[userId] = nil
-                continue
-            }
-            if let ratchet = session.getKeyRatchet(userId: userId) {
-                decryptor.transitionToKeyRatchet(ratchet)
-            } else {
-                // No ratchet for a user still in the roster: drop the stale
-                // decryptor; it is recreated (and re-keyed) on the next frame.
-                decryptors[userId] = nil
-            }
-        }
+        roster.synchronize(&decryptors, session: session)
     }
 
     /// Prepares receive-side transforms for a retained MLS group whose DAVE
@@ -2328,7 +1707,7 @@ public actor DaveSessionCoordinator {
         // external sender rejection, say). That first report is the cause; this
         // one is the same event seen from below. Keep the specific
         // classification rather than flattening it to `nativeMlsFailure`.
-        if handshakeState == .failed, lastFailureReport?.sessionGeneration == generation {
+        if handshakeState == .failed, recorder.lastFailure?.sessionGeneration == generation {
             return
         }
         // Source and reason are preserved as separate fields so a host can
@@ -2339,6 +1718,15 @@ public actor DaveSessionCoordinator {
             origin: .nativeMls,
             nativeSource: source,
             nativeReason: reason
+        )
+    }
+
+    private func failClosed(_ error: Error, context: String) {
+        let failure = error as? DaveError
+        failClosed(
+            reason: "\(context) failed: \(error.localizedDescription)",
+            code: failure?.failureCode ?? .unknown,
+            origin: failure?.failureOrigin ?? .wrapper
         )
     }
 
@@ -2364,24 +1752,16 @@ public actor DaveSessionCoordinator {
         activeTransitionId = nil
         decryptors.removeAll()
         assignedSsrcs.removeAll()
-        stagedTransitions.removeAll()
-        stagedTransitionOrder.removeAll()
-        // These actions and replay entries are bound to the failed native
-        // session generation. Keeping them would let a reconnect send a key
-        // package, commit, or transition-ready signal for invalidated state.
-        transitionLedger.removeAll()
-        transitionLedgerOrder.removeAll()
-        pendingOutboundActions.removeAll()
-        pendingOutboundActionOrder.removeAll()
+        // Ledger entries and queued bytes are bound to the revoked generation.
+        transitions = DaveTransitionStore()
+        outbox = DaveOutboundQueue()
         hasIssuedInitialKeyPackage = false
         hasSentInitialKeyPackage = false
         pendingEpoch = nil
         pendingTransitionId = nil
         pendingProtocolVersion = nil
-        rosterUserIds.removeAll()
-        rosterMemberSignatures.removeAll()
-        unrecognizedRosterUserIds.removeAll()
-        clearMediaReadinessWatchdog()
+        roster = DaveRoster()
+        readiness.clear()
         handshakeState = .failed
         lastMlsError = reason
         lastRecoveryAction = .failClosed
@@ -2395,7 +1775,7 @@ public actor DaveSessionCoordinator {
             message: reason,
             sessionGeneration: sessionGeneration
         )
-        lastFailureReport = report
+        recorder.lastFailure = report
         setMediaReady(false, reason: "failed closed")
         emit(.sessionFailedClosed, outcome: .failed, recoveryHint: .recreateSession, failure: report)
     }
@@ -2442,96 +1822,33 @@ public actor DaveSessionCoordinator {
         recoveryHint: DaveRecoveryHint = .none
     ) -> DiscordDaveTransitionResult {
         DiscordDaveTransitionResult(
-            outboundActions: actions,
+            outboundActions: handshakeState == .failed ? [] : actions,
             mediaReady: mediaReady,
-            recoveryHint: recoveryHint,
+            recoveryHint: handshakeState == .failed ? .recreateSession : recoveryHint,
             diagnostics: getDiagnostics(),
-            rosterUserIds: rosterUserIds,
-            unrecognizedRosterUserIds: unrecognizedRosterUserIds
+            rosterUserIds: roster.userIds,
+            unrecognizedRosterUserIds: roster.unrecognized
         )
     }
 
-    private func clearMediaReadinessWatchdog() {
-        mediaReadinessWatchdogTask?.cancel()
-        mediaReadinessWatchdogTask = nil
-        mediaReadinessWatchdogStartedAt = nil
-        mediaReadinessWatchdogStartedDate = nil
-        mediaReadinessWatchdogTimeout = limits.mediaReadinessTimeout
-        mediaReadinessWatchdogReason = nil
-        // `mediaReadinessWatchdogExpiry` deliberately survives: it is the
-        // explanation for a revocation that has already happened.
+    private func startWatchdog(reason: String, timeout: TimeInterval?) {
+        let generation = sessionGeneration
+        readiness.start(reason: reason, timeout: timeout ?? limits.mediaReadinessTimeout) { [weak self] startedAt in
+            await self?.expireMediaReadinessWatchdog(sessionGeneration: generation, startedAt: startedAt)
+        }
     }
 
-    /// Keeps media paused after installing a new ratchet until Discord confirms
-    /// the matching Execute Transition. Preserve an existing watchdog (which
-    /// carries the transition ID supplied by the high-level gateway helper).
     private func beginMediaReadinessWait(reason: String, timeout: TimeInterval? = nil) {
         setMediaReady(false, reason: reason)
-        if mediaReadinessWatchdogStartedAt == nil {
-            mediaReadinessWatchdogStartedAt = .now
-            mediaReadinessWatchdogStartedDate = Date()
-            mediaReadinessWatchdogTimeout = Self.normalizedWatchdogTimeout(
-                timeout ?? limits.mediaReadinessTimeout
-            )
-            mediaReadinessWatchdogReason = reason
-            mediaReadinessWatchdogExpiry = nil
-            scheduleMediaReadinessWatchdog()
-            emit(.watchdogStarted, outcome: .observed, detail: reason)
-        }
-    }
-
-    /// Turns the pull-style watchdog state into an actual safety boundary. A
-    /// stalled gateway transition must revoke media rather than leaving the
-    /// application silently transmitting on an indeterminate MLS state.
-    private func scheduleMediaReadinessWatchdog() {
-        mediaReadinessWatchdogTask?.cancel()
-        mediaReadinessWatchdogTask = nil
-
-        guard let startedAt = mediaReadinessWatchdogStartedAt else { return }
-        let timeout = mediaReadinessWatchdogTimeout
-        let generation = sessionGeneration
-
-        if timeout <= 0 {
-            mediaReadinessWatchdogTask = Task { [weak self] in
-                await self?.expireMediaReadinessWatchdog(
-                    sessionGeneration: generation,
-                    startedAt: startedAt
-                )
-            }
-            return
-        }
-
-        mediaReadinessWatchdogTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(timeout))
-            } catch {
-                return
-            }
-            await self?.expireMediaReadinessWatchdog(
-                sessionGeneration: generation,
-                startedAt: startedAt
-            )
-        }
-    }
-
-    /// Converts a `Duration` to seconds without losing sub-second precision.
-    private static func seconds(_ duration: Duration) -> TimeInterval {
-        let components = duration.components
-        return TimeInterval(components.seconds) + TimeInterval(components.attoseconds) * 1e-18
-    }
-
-    private static func normalizedWatchdogTimeout(_ timeout: TimeInterval) -> TimeInterval {
-        timeout.isFinite ? max(0, timeout) : 0
+        guard !readiness.isWaiting else { return }
+        startWatchdog(reason: reason, timeout: timeout)
+        emit(.watchdogStarted, outcome: .observed, detail: reason)
     }
 
     private func expireMediaReadinessWatchdog(sessionGeneration: UInt64, startedAt: ContinuousClock.Instant) {
         guard sessionGeneration == self.sessionGeneration,
-              mediaReadinessWatchdogStartedAt == startedAt,
-              case .timedOut(let reason, _) = evaluateMediaReadinessWatchdog() else {
-            return
-        }
+              let reason = readiness.expire(startedAt: startedAt) else { return }
         emit(.watchdogExpired, outcome: .failed, detail: reason)
-        mediaReadinessWatchdogExpiry = (reason: reason, recoveryHint: .recreateSession)
         failClosed(
             reason: "DAVE media readiness watchdog expired: \(reason)",
             code: .watchdogExpired,

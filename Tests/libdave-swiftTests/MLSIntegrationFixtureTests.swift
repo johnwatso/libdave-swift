@@ -3,14 +3,8 @@ import XCTest
 
 /// Runs a captured, internally consistent MLS session end to end.
 ///
-/// Every other test in this package stops at the boundary of real MLS: they
-/// prove the state machine, lifetimes, and native error handling are sound, but
-/// nothing exercises an actual key ratchet, an actual re-key, or actual
-/// encrypted media. That gap cannot be closed with synthetic bytes — an
-/// external sender, key package, Welcome, Commit, roster, and ratchets are all
-/// bound to one MLS group state — so it needs a fixture captured from a real
-/// (disposable, non-production) Voice session.
-///
+/// RuntimeMLSIntegrationTests handles live joins, rekeys and encrypted
+/// audio. These optional fixtures cover recorded gateway sequences.
 /// This harness is the consumer for that fixture. Drop one or more JSON files
 /// into `Tests/libdave-swiftTests/Fixtures/mls-integration/` following
 /// `Docs/MLS_INTEGRATION_FIXTURES.md` and they run automatically. With no
@@ -68,13 +62,7 @@ final class MLSIntegrationFixtureTests: XCTestCase {
         let fixtures = Self.fixtureURLs().filter { $0.lastPathComponent != Self.selfCheckFixtureName }
         try XCTSkipIf(
             fixtures.isEmpty,
-            """
-            No captured MLS fixture present, so real key ratchets, re-keys, and \
-            encrypted media remain unverified. Everything else in this package \
-            is tested; this is the known gap. See \
-            Docs/MLS_INTEGRATION_FIXTURES.md for how to capture one into \
-            Tests/libdave-swiftTests/Fixtures/mls-integration/.
-            """
+            "No captured MLS fixture present. See Docs/MLS_INTEGRATION_FIXTURES.md for optional replay coverage."
         )
 
         for url in fixtures {

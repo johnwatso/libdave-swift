@@ -18,8 +18,12 @@ DAVE_EXTERNAL_SENDER_HELPER="$PWD/.build/native-rebuild/build/integration/dave_e
 `RuntimeMLSIntegrationTests` establishes A and B through a live proposal,
 Commit, and Welcome; checks the complete roster, epoch authenticator, pairwise
 fingerprint, and encrypted audio; adds C in a second epoch; verifies C remains
-blocked until Execute; then proves A's rekeyed media decrypts at B and C. CI
-rebuilds the same immutable native inputs before running this test.
+blocked until Execute; then proves A's rekeyed media decrypts at B and C.
+Two more arrivals exercise C applying its own Commit and another member's
+Commit, with all five members checking the new epoch and exchanging media.
+CI rebuilds the same immutable native inputs before running this test.
+An explicit `DAVE_EXTERNAL_SENDER_HELPER` must point to an executable.
+Local runs without an override skip the test if the default helper is absent.
 
 ## Running a fixture
 

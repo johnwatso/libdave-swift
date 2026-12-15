@@ -188,6 +188,7 @@ public final class DaveSession {
         // Validate before it can escape the identity directory.
         if let authSessionId {
             try DavePersistedIdentityStore.validate(authSessionId: authSessionId)
+            try DavePersistedIdentityStore.prepareStorage()
         }
 
         let bridge = DaveSessionCallbackBridge()
@@ -203,17 +204,12 @@ public final class DaveSession {
 
         guard let handle = handleOpt else {
             bridge.deactivate()
+            DaveNativeCallbackContextRetainer.shared.retireAfterNativeLifetime(bridge)
             throw DaveError.sessionCreationFailed
         }
 
         self.handle = handle
         self.callbackBridge = bridge
-
-        if authSessionId != nil {
-            // Native code creates the key file 0600 but leaves the directory
-            // world-readable. Tighten it as soon as it can exist.
-            DavePersistedIdentityStore.hardenStoragePermissions()
-        }
     }
 
     deinit {

@@ -2,27 +2,21 @@ import Foundation
 import XCTest
 @testable import libdave_swift
 
-/// Runs a genuine two-member MLS establishment and encrypted media round trip.
+/// Establishes an MLS group and exchanges encrypted media as it grows to five members.
 ///
 /// Captured Welcome bytes cannot be replayed against a newly generated key
 /// package, so the pinned native build produces a test-only external-sender
 /// helper. The helper keeps its signing key alive while this test exchanges the
 /// live key package, proposal, combined commit/welcome, commit, and Welcome.
 final class RuntimeMLSIntegrationTests: XCTestCase {
-    func testTwoMemberMlsEstablishmentAndEncryptedAudioRoundTrip() async throws {
-        let helperURL = Self.integrationHelperURL
-        try XCTSkipUnless(
-            FileManager.default.isExecutableFile(atPath: helperURL.path),
-            "Build the pinned integration helper with Scripts/build-native-framework.sh"
-        )
-
+    func testMlsEstablishmentRekeysAndEncryptedAudioRoundTrip() async throws {
         let groupId: UInt64 = 1_234_567_890
         let userA = "1234123412341234"
         let userB = "5678567856785678"
         let userC = "9012901290129012"
         let initialUsers = [userA, userB]
         let rekeyedUsers = [userA, userB, userC]
-        let helper = try ExternalSenderHelper(executableURL: helperURL, groupId: groupId)
+        let helper = try makeHelper(groupId: groupId)
         defer { helper.stop() }
 
         let externalSender = try helper.readPayload(named: "EXTERNAL_SENDER")
@@ -230,6 +224,56 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         }
     }
 
+    func testEarlyResetReplaysOneKeyPackageAndRecoveryBatchIsAtomic() async throws {
+        let groupId: UInt64 = 4252
+        let helper = try makeHelper(groupId: groupId)
+        defer { helper.stop() }
+        let sender = try helper.readPayload(named: "EXTERNAL_SENDER")
+        let coordinator = DaveSessionCoordinator(limits: .init(maximumPendingOutboundActions: 1))
+        try await coordinator.configureForDiscordVoice(groupId: groupId, selfUserId: "22", protocolVersion: 1)
+        let initial = try await coordinator.consumeDiscordGatewayEvent(.externalSender(sender))
+        let initialID = try XCTUnwrap(initial.pendingActions.first?.id)
+        await coordinator.acknowledgeDiscordGatewayAction(initialID)
+
+        _ = try await coordinator.consumeDiscordGatewayEvent(.executeTransition(0))
+        let prepare = DiscordDaveGatewayEvent.prepareEpoch(protocolVersion: 1, epoch: 1, transitionId: 91)
+        let reset = try await coordinator.consumeDiscordGatewayEvent(prepare)
+        XCTAssertEqual(reset.diagnostics.watchdog.state, .inactive)
+        XCTAssertFalse(reset.mediaReady)
+        XCTAssertEqual(reset.pendingActions.count, 1)
+        let envelope = try XCTUnwrap(reset.pendingActions.first)
+        guard case .mlsKeyPackage = envelope.action else { return XCTFail("Expected a new key package") }
+        XCTAssertNotEqual(envelope.id, initialID)
+        let replay = try await coordinator.consumeDiscordGatewayEvent(prepare)
+        XCTAssertEqual(replay.pendingActions, reset.pendingActions)
+        await coordinator.acknowledgeDiscordGatewayAction(envelope.id)
+        let acknowledged = try await coordinator.consumeDiscordGatewayEvent(prepare)
+        XCTAssertTrue(acknowledged.pendingActions.isEmpty)
+
+        // Invalid transition recovery needs two slots for the notification
+        // and fresh key package. Neither may escape on a one-slot outbox.
+        let failed = try await coordinator.consumeDiscordGatewayEvent(.commit(Data(), transitionId: 92))
+        XCTAssertEqual(failed.diagnostics.handshakeState, .failed)
+        XCTAssertEqual(failed.diagnostics.lastFailure?.code, .resourceLimitExceeded)
+        XCTAssertEqual(failed.diagnostics.lastRecoveryAction, .failClosed)
+        XCTAssertEqual(failed.recoveryHint, .recreateSession)
+        XCTAssertTrue(failed.pendingActions.isEmpty)
+        XCTAssertEqual(failed.diagnostics.pendingOutboundActionCount, 0)
+        XCTAssertEqual(failed.diagnostics.recentEvents.last?.kind, .sessionFailedClosed)
+    }
+
+    private func makeHelper(groupId: UInt64) throws -> ExternalSenderHelper {
+        let helperURL = Self.integrationHelperURL
+        guard FileManager.default.isExecutableFile(atPath: helperURL.path) else {
+            if ProcessInfo.processInfo.environment["DAVE_EXTERNAL_SENDER_HELPER"] != nil {
+                throw IntegrationHelperError.unavailable(helperURL.path)
+            }
+            throw XCTSkip("Build the pinned integration helper with Scripts/build-native-framework.sh")
+        }
+
+        return try ExternalSenderHelper(executableURL: helperURL, groupId: groupId)
+    }
+
     private static var integrationHelperURL: URL {
         if let override = ProcessInfo.processInfo.environment["DAVE_EXTERNAL_SENDER_HELPER"] {
             return URL(fileURLWithPath: override)
@@ -314,6 +358,7 @@ private final class ExternalSenderHelper {
 }
 
 private enum IntegrationHelperError: Error, CustomStringConvertible {
+    case unavailable(String)
     case invalidHexadecimal
     case invalidUTF8
     case unexpectedResponse(expected: String, actual: String)
@@ -321,6 +366,8 @@ private enum IntegrationHelperError: Error, CustomStringConvertible {
 
     var description: String {
         switch self {
+        case .unavailable(let path):
+            return "DAVE_EXTERNAL_SENDER_HELPER is missing or not executable at \(path)"
         case .invalidHexadecimal:
             return "integration helper returned invalid hexadecimal bytes"
         case .invalidUTF8:
