@@ -63,6 +63,7 @@ public final class DaveDecryptor {
     ///   - encryptedFrame: The encrypted frame bytes.
     /// - Returns: The decrypted plaintext frame bytes.
     public func decrypt(mediaType: DaveMediaType, encryptedFrame: Data) throws -> Data {
+        try DaveCoreInputValidator.validateMediaFrame(encryptedFrame)
         // Cheap no-op unless a recent transition parked a ratchet; this is what
         // releases them once their window has passed on a steady media path.
         retiredRatchets.prune()

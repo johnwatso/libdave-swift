@@ -272,7 +272,10 @@ public final class DaveSession {
     /// sufficient guard, because empty `Data` may still vend a non-`nil`
     /// pointer. The rejection is recorded as an MLS failure so it surfaces
     /// through ``takeLastMLSFailure()`` on the usual path.
-    public func setExternalSender(_ externalSender: Data) {
+    ///
+    /// Throws ``DaveError/payloadTooLarge(kind:maximum:actual:)`` before
+    /// entering native code when the payload exceeds the Core safety ceiling.
+    public func setExternalSender(_ externalSender: Data) throws {
         guard !externalSender.isEmpty else {
             callbackBridge.recordFailure(
                 source: "libdave-swift",
@@ -280,6 +283,7 @@ public final class DaveSession {
             )
             return
         }
+        try DaveCoreInputValidator.validateMlsPayload(externalSender, kind: "external sender")
 
         externalSender.withUnsafeBytes { rawBuffer in
             if let baseAddress = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) {
@@ -292,9 +296,13 @@ public final class DaveSession {
     ///
     /// Returns `nil` for an empty payload rather than forwarding it: see the
     /// note on ``setExternalSender(_:)`` for why zero-length buffers are not
-    /// handed to native code.
-    public func processProposals(_ proposals: Data, recognizedUserIds: [String]) -> Data? {
+    /// handed to native code. Oversized payloads or recognized-user lists
+    /// throw ``DaveError/payloadTooLarge(kind:maximum:actual:)`` before any
+    /// strings are duplicated or bytes enter native code.
+    public func processProposals(_ proposals: Data, recognizedUserIds: [String]) throws -> Data? {
         guard !proposals.isEmpty else { return nil }
+        try DaveCoreInputValidator.validateMlsPayload(proposals, kind: "proposals")
+        try DaveCoreInputValidator.validateRecognizedUserIds(recognizedUserIds)
         var outputPtr: UnsafeMutablePointer<UInt8>? = nil
         var outputLength: Int = 0
 
@@ -330,8 +338,10 @@ public final class DaveSession {
     /// Processes an incoming MLS commit message.
     ///
     /// An empty payload yields a failed result without entering native code.
-    public func processCommit(_ commit: Data) -> DaveCommitResult {
+    /// Oversized payloads throw before native parsing begins.
+    public func processCommit(_ commit: Data) throws -> DaveCommitResult {
         guard !commit.isEmpty else { return DaveCommitResult(handle: nil) }
+        try DaveCoreInputValidator.validateMlsPayload(commit, kind: "commit")
         let resultHandle = commit.withUnsafeBytes { commitBuffer -> DAVECommitResultHandle? in
             let commitPtr = commitBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self)
             return daveSessionProcessCommit(handle, commitPtr, commit.count)
@@ -342,8 +352,15 @@ public final class DaveSession {
     /// Processes an incoming MLS welcome message to join a group.
     ///
     /// Returns `nil` for an empty payload without entering native code.
-    public func processWelcome(_ welcome: Data, recognizedUserIds: [String]) -> DaveWelcomeResult? {
+    /// Oversized payloads or recognized-user lists throw before native parsing
+    /// or string duplication begins.
+    public func processWelcome(
+        _ welcome: Data,
+        recognizedUserIds: [String]
+    ) throws -> DaveWelcomeResult? {
         guard !welcome.isEmpty else { return nil }
+        try DaveCoreInputValidator.validateMlsPayload(welcome, kind: "welcome")
+        try DaveCoreInputValidator.validateRecognizedUserIds(recognizedUserIds)
         let cStrings = recognizedUserIds.map { strdup($0) }
         defer {
             for ptr in cStrings {

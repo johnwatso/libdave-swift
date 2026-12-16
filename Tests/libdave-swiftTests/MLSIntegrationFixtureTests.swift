@@ -29,6 +29,7 @@ final class MLSIntegrationFixtureTests: XCTestCase {
         let epoch: UInt64?
         let protocolVersion: UInt16?
         let recognizedUserIds: [String]?
+        let rosterRevision: UInt64?
         let fromUserId: String?
         let ssrc: UInt32?
         let expect: Expectation?
@@ -137,6 +138,11 @@ final class MLSIntegrationFixtureTests: XCTestCase {
                 }
 
             default:
+                if ["proposals", "welcome", "commit"].contains(step.event) {
+                    try await coordinator.updateDiscordRecognizedRoster(
+                        try Self.recognizedRoster(step, context)
+                    )
+                }
                 let event = try Self.gatewayEvent(step, context)
                 do {
                     let result = try await coordinator.consumeDiscordGatewayEvent(event)
@@ -207,18 +213,28 @@ final class MLSIntegrationFixtureTests: XCTestCase {
         case "proposals":
             return .proposals(
                 try data(step.payloadHex, context),
-                recognizedUserIds: step.recognizedUserIds ?? []
+                rosterRevision: try XCTUnwrap(
+                    step.rosterRevision,
+                    "\(context): rosterRevision required"
+                )
             )
         case "welcome":
             return .welcome(
                 try data(step.payloadHex, context),
                 transitionId: try XCTUnwrap(step.transitionId, "\(context): transitionId required"),
-                recognizedUserIds: step.recognizedUserIds ?? []
+                rosterRevision: try XCTUnwrap(
+                    step.rosterRevision,
+                    "\(context): rosterRevision required"
+                )
             )
         case "commit":
             return .commit(
                 try data(step.payloadHex, context),
-                transitionId: try XCTUnwrap(step.transitionId, "\(context): transitionId required")
+                transitionId: try XCTUnwrap(step.transitionId, "\(context): transitionId required"),
+                rosterRevision: try XCTUnwrap(
+                    step.rosterRevision,
+                    "\(context): rosterRevision required"
+                )
             )
         case "executeTransition":
             return .executeTransition(try XCTUnwrap(step.transitionId, "\(context): transitionId required"))
@@ -231,6 +247,22 @@ final class MLSIntegrationFixtureTests: XCTestCase {
         default:
             throw XCTSkip("\(context): unknown fixture event '\(step.event)'")
         }
+    }
+
+    private static func recognizedRoster(
+        _ step: Step,
+        _ context: String
+    ) throws -> DiscordDaveRosterSnapshot {
+        .init(
+            userIds: try XCTUnwrap(
+                step.recognizedUserIds,
+                "\(context): recognizedUserIds required"
+            ),
+            revision: try XCTUnwrap(
+                step.rosterRevision,
+                "\(context): rosterRevision required"
+            )
+        )
     }
 
     private static func name(of action: DiscordDaveOutboundAction) -> String {

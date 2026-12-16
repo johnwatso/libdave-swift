@@ -107,6 +107,7 @@ public final class DaveEncryptor {
     ///   - frame: The plaintext frame bytes.
     /// - Returns: The encrypted frame bytes.
     public func encrypt(mediaType: DaveMediaType, ssrc: UInt32, frame: Data) throws -> Data {
+        try DaveCoreInputValidator.validateMediaFrame(frame)
         // Releases parked ratchets once their window has passed (see
         // `setKeyRatchet`); a no-op on the common steady-state path.
         retiredRatchets.prune()

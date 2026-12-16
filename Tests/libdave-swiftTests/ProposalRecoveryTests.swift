@@ -17,13 +17,19 @@ final class ProposalRecoveryTests: XCTestCase {
             source: nativeSource,
             reason: nativeReason
         )
+        try await coordinator.updateDiscordRecognizedRoster(
+            .init(
+                userIds: ["424242424242424242", "515151515151515151"],
+                revision: 1
+            )
+        )
 
         // The seam intercepts this marker before the native boundary, so the
         // test does not depend on invented or version-specific MLS bytes.
         do {
             _ = try await coordinator.processDiscordProposalsForOutbound(
                 Data("test-seam-proposal".utf8),
-                recognizedUserIds: ["424242424242424242", "515151515151515151"]
+                rosterRevision: 1
             )
             XCTFail("A native proposal failure must fail the session closed")
         } catch let error as DaveError {
@@ -54,7 +60,8 @@ final class ProposalRecoveryTests: XCTestCase {
         do {
             _ = try await coordinator.processDiscordCommitForOutbound(
                 Data("must-not-reach-native-commit".utf8),
-                transitionId: 81
+                transitionId: 81,
+                rosterRevision: 1
             )
             XCTFail("A Commit must not run against a failed native session")
         } catch let error as DaveError {
@@ -68,7 +75,7 @@ final class ProposalRecoveryTests: XCTestCase {
             _ = try await coordinator.processDiscordWelcomeForOutbound(
                 Data("must-not-reach-native-welcome".utf8),
                 transitionId: 82,
-                recognizedUserIds: ["424242424242424242"]
+                rosterRevision: 1
             )
             XCTFail("A Welcome must not run against a failed native session")
         } catch let error as DaveError {

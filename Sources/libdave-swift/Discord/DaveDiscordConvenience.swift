@@ -5,11 +5,19 @@ public enum DiscordTransition: Sendable {
     /// Join a group by processing a Welcome message.
     /// Parameters:
     ///   - welcomeData: Serialized MLS welcome message bytes.
-    ///   - recognizedUserIds: Roster user IDs recognized by the client.
-    case welcome(Data, recognizedUserIds: [String])
+    ///   - rosterRevision: Previously installed authoritative roster revision.
+    case welcome(Data, rosterRevision: UInt64)
 
     /// Advance the MLS epoch by processing an incoming Commit message.
     /// Parameters:
     ///   - commitData: Serialized MLS commit message bytes.
-    case commit(Data)
+    ///   - rosterRevision: Previously installed authoritative roster revision.
+    case commit(Data, rosterRevision: UInt64)
+
+    var rosterRevision: UInt64 {
+        switch self {
+        case .welcome(_, let rosterRevision), .commit(_, let rosterRevision):
+            return rosterRevision
+        }
+    }
 }

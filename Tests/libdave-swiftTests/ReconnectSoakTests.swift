@@ -62,12 +62,22 @@ final class ReconnectSoakTests: XCTestCase {
                 protocolVersion: 1
             )
             try await coordinator.setPassthroughMode(true)
+            try await coordinator.updateDiscordRecognizedRoster(
+                .init(
+                    userIds: ["424242424242424242"],
+                    revision: UInt64(round)
+                )
+            )
 
             // Drive both media directions and a few gateway events, then tear
             // the session down the way a dropped WebSocket would.
             _ = await coordinator.executeDiscordTransition(UInt64(round))
             _ = try? await coordinator.consumeDiscordGatewayEvent(
-                .commit(Data([0x01, 0x02, 0x03]), transitionId: UInt64(round))
+                .commit(
+                    Data([0x01, 0x02, 0x03]),
+                    transitionId: UInt64(round),
+                    rosterRevision: UInt64(round)
+                )
             )
             _ = try? await coordinator.decryptDiscordAudioFrame(
                 Data([0x09]),

@@ -6,7 +6,8 @@ enum DaveTransitionKind: String {
 }
 
 /// Events without transition IDs are identified by their payload. Events
-/// with an ID keep their digest separately so conflicting bytes are detected.
+/// with an ID keep their digest separately so conflicting bytes are detected;
+/// ledger entries also bind the authoritative roster snapshot when present.
 struct DaveLedgerKey: Hashable {
     let kind: DaveTransitionKind
     let transitionId: UInt64?
@@ -18,8 +19,27 @@ struct DaveLedgerKey: Hashable {
         digest = transitionId == nil ? Self.digest(payload) : nil
     }
 
-    static func digest(_ payload: Data?) -> Data? {
-        payload.map { Data(SHA256.hash(data: $0)) }
+    static func digest(
+        _ payload: Data?,
+        recognizedRoster: DiscordDaveRosterSnapshot? = nil
+    ) -> Data? {
+        guard payload != nil || recognizedRoster != nil else { return nil }
+        var input = Data()
+        append(payload ?? Data(), to: &input)
+        if let recognizedRoster {
+            var revision = recognizedRoster.revision.bigEndian
+            withUnsafeBytes(of: &revision) { input.append(contentsOf: $0) }
+            for userId in Set(recognizedRoster.userIds).sorted() {
+                append(Data(userId.utf8), to: &input)
+            }
+        }
+        return Data(SHA256.hash(data: input))
+    }
+
+    private static func append(_ value: Data, to input: inout Data) {
+        var length = UInt64(value.count).bigEndian
+        withUnsafeBytes(of: &length) { input.append(contentsOf: $0) }
+        input.append(value)
     }
 }
 
@@ -28,13 +48,16 @@ struct DaveLedgerKey: Hashable {
 struct DaveTransitionStore {
     struct Staged {
         let outboundRatchet: DaveKeyRatchet?
+        /// Trusted local order in which native MLS produced this ratchet.
+        /// Execute-only placeholders have no generation until MLS catches up.
+        let ratchetGeneration: UInt64?
         let protocolVersion: UInt16
         let source: DaveTransitionKind
         let executeSeen: Bool
     }
 
     struct Entry {
-        let payloadDigest: Data?
+        let inputDigest: Data?
         let actions: [DiscordDaveOutboundAction]
         var recoveryHint: DaveRecoveryHint
         var outboundActionIDs: [UUID] = []
@@ -44,6 +67,10 @@ struct DaveTransitionStore {
     private(set) var stagedIDs: [UInt64] = []
     private(set) var ledger: [DaveLedgerKey: Entry] = [:]
     private var order: [DaveLedgerKey] = []
+    /// Bounded tombstones let a delayed Execute be recognized after its
+    /// obsolete staged ratchet has been released.
+    private var ratchetGenerations: [UInt64: UInt64] = [:]
+    private var ratchetGenerationIDs: [UInt64] = []
 
     /// Staged entries form a sliding window. Replacing an early Execute with
     /// its ratchet retains its position and needs no extra capacity.
@@ -58,6 +85,9 @@ struct DaveTransitionStore {
             stagedIDs.append(id)
         }
         staged[id] = value
+        if let generation = value.ratchetGeneration {
+            recordRatchetGeneration(generation, for: id, limit: limit)
+        }
         return evicted
     }
 
@@ -70,6 +100,25 @@ struct DaveTransitionStore {
         removeStaged(id)
         let key = DaveLedgerKey(kind: .execute, transitionId: id, payload: nil)
         ledger[key]?.recoveryHint = DaveRecoveryHint.none
+    }
+
+    func ratchetGeneration(for id: UInt64) -> UInt64? {
+        ratchetGenerations[id]
+    }
+
+    /// Releases only ratchets known to precede the newly active generation.
+    /// Execute-only placeholders remain valid because their MLS generation is
+    /// not known until the matching Welcome, Commit, or Prepare arrives.
+    @discardableResult
+    mutating func retireStagedRatchets(olderThan generation: UInt64) -> [UInt64] {
+        let retired = stagedIDs.filter { id in
+            guard let candidate = staged[id]?.ratchetGeneration else { return false }
+            return candidate < generation
+        }
+        for id in retired {
+            removeStaged(id)
+        }
+        return retired
     }
 
     func hasConflictingMLSKind(_ kind: DaveTransitionKind, id: UInt64) -> Bool {
@@ -101,5 +150,21 @@ struct DaveTransitionStore {
 
     mutating func attach(_ ids: [UUID], to key: DaveLedgerKey) {
         ledger[key]?.outboundActionIDs = ids
+    }
+
+    private mutating func recordRatchetGeneration(_ generation: UInt64, for id: UInt64, limit: Int) {
+        if ratchetGenerations[id] == nil {
+            if ratchetGenerationIDs.count >= limit {
+                // Prefer a historical tombstone. If every remembered ID is
+                // still staged, the staged window just evicted one above and
+                // that ID is now safe to forget because its ratchet is gone.
+                let index = ratchetGenerationIDs.firstIndex { staged[$0] == nil }
+                    ?? ratchetGenerationIDs.startIndex
+                let expired = ratchetGenerationIDs.remove(at: index)
+                ratchetGenerations[expired] = nil
+            }
+            ratchetGenerationIDs.append(id)
+        }
+        ratchetGenerations[id] = generation
     }
 }

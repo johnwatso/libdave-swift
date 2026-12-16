@@ -20,6 +20,7 @@ inert.
       "payloadHex": "<serialized MLS welcome>",
       "transitionId": 2,
       "recognizedUserIds": ["424242424242424242", "515151515151515151"],
+      "rosterRevision": 1,
       "expect": {
         "actions": ["transitionReady"],
         "mediaReady": false,
@@ -48,6 +49,8 @@ inert.
       "event": "commit",
       "payloadHex": "<serialized MLS commit for the next epoch>",
       "transitionId": 3,
+      "recognizedUserIds": ["424242424242424242", "515151515151515151"],
+      "rosterRevision": 2,
       "expect": { "actions": ["transitionReady"], "mediaReady": false }
     },
     {

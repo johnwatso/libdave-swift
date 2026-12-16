@@ -75,7 +75,9 @@ Capture these from a disposable, non-production test Voice session or generate t
 
 - serialized external-sender bytes;
 - serialized Welcome and/or Commit bytes, in the order received;
-- the protocol version, synthetic group ID, transition ID, and the complete numeric Snowflake roster supplied with each transition;
+- the protocol version, synthetic group ID, transition ID, and each complete
+  numeric Snowflake roster with its authenticated, monotonically increasing
+  host roster revision;
 - the expected gateway actions (`mlsKeyPackage`, `transitionReady`, or ordered recovery actions); and
 - a non-secret test media frame with its expected round-trip result.
 

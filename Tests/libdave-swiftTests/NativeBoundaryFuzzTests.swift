@@ -106,7 +106,7 @@ final class NativeBoundaryFuzzTests: XCTestCase {
             // native session unusable, and reusing it would mask later results.
             let session = try makeSession()
 
-            let commitResult = session.processCommit(payload)
+            let commitResult = try session.processCommit(payload)
             // Malformed bytes must never be reported as an applied commit.
             if !commitResult.isFailed && !commitResult.isIgnored {
                 XCTAssertLessThanOrEqual(
@@ -119,14 +119,17 @@ final class NativeBoundaryFuzzTests: XCTestCase {
             _ = commitResult.rosterMemberIds
             _ = commitResult.getRosterMemberSignature(rosterId: 0)
 
-            let welcomeResult = session.processWelcome(payload, recognizedUserIds: ["424242424242424242"])
+            let welcomeResult = try session.processWelcome(
+                payload,
+                recognizedUserIds: ["424242424242424242"]
+            )
             if let welcomeResult {
                 _ = welcomeResult.rosterMemberIds
                 _ = welcomeResult.getRosterMemberSignature(rosterId: 0)
             }
 
-            _ = session.processProposals(payload, recognizedUserIds: ["424242424242424242"])
-            session.setExternalSender(payload)
+            _ = try session.processProposals(payload, recognizedUserIds: ["424242424242424242"])
+            try session.setExternalSender(payload)
             _ = session.takeLastMLSFailure()
             _ = session.lastEpochAuthenticator
             _ = session.getKeyRatchet(userId: "424242424242424242")
@@ -184,14 +187,14 @@ final class NativeBoundaryFuzzTests: XCTestCase {
     /// exposed — but that API is public and documented.
     func testEmptyExternalSenderIsRejectedInsteadOfCrashing() throws {
         let session = try makeSession()
-        session.setExternalSender(Data())
+        try session.setExternalSender(Data())
 
         let failure = session.takeLastMLSFailure()
         XCTAssertNotNil(failure, "an empty external sender must be reported as a failure")
         XCTAssertFalse(failure?.reason.isEmpty ?? true)
 
         // The session must remain usable afterwards.
-        session.setExternalSender(Data([0x00, 0x01, 0x02]))
+        try session.setExternalSender(Data([0x00, 0x01, 0x02]))
         XCTAssertNotNil(session.marshalledKeyPackage)
     }
 
@@ -200,9 +203,122 @@ final class NativeBoundaryFuzzTests: XCTestCase {
     func testEmptyPayloadsAreRejectedByEveryMlsEntryPoint() throws {
         let session = try makeSession()
 
-        XCTAssertTrue(session.processCommit(Data()).isFailed)
-        XCTAssertNil(session.processWelcome(Data(), recognizedUserIds: ["424242424242424242"]))
-        XCTAssertNil(session.processProposals(Data(), recognizedUserIds: ["424242424242424242"]))
+        XCTAssertTrue(try session.processCommit(Data()).isFailed)
+        XCTAssertNil(try session.processWelcome(Data(), recognizedUserIds: ["424242424242424242"]))
+        XCTAssertNil(try session.processProposals(Data(), recognizedUserIds: ["424242424242424242"]))
+    }
+
+    /// Every direct Core entry point must reject input above its fixed safety
+    /// ceiling with the same typed error before native parsing or allocation.
+    func testCoreSafetyLimitsRejectOversizedInputs() throws {
+        let session = try makeSession()
+        let oversizedMlsPayload = Data(
+            repeating: 0x41,
+            count: DaveCoreSafetyLimits.maximumMlsPayloadBytes + 1
+        )
+
+        assertPayloadTooLarge(
+            kind: "external sender",
+            maximum: DaveCoreSafetyLimits.maximumMlsPayloadBytes,
+            actual: oversizedMlsPayload.count
+        ) {
+            try session.setExternalSender(oversizedMlsPayload)
+        }
+        assertPayloadTooLarge(
+            kind: "proposals",
+            maximum: DaveCoreSafetyLimits.maximumMlsPayloadBytes,
+            actual: oversizedMlsPayload.count
+        ) {
+            try session.processProposals(oversizedMlsPayload, recognizedUserIds: [])
+        }
+        assertPayloadTooLarge(
+            kind: "commit",
+            maximum: DaveCoreSafetyLimits.maximumMlsPayloadBytes,
+            actual: oversizedMlsPayload.count
+        ) {
+            try session.processCommit(oversizedMlsPayload)
+        }
+        assertPayloadTooLarge(
+            kind: "welcome",
+            maximum: DaveCoreSafetyLimits.maximumMlsPayloadBytes,
+            actual: oversizedMlsPayload.count
+        ) {
+            try session.processWelcome(oversizedMlsPayload, recognizedUserIds: [])
+        }
+
+        let tooManyUsers = Array(
+            repeating: "424242424242424242",
+            count: DaveCoreSafetyLimits.maximumRosterMembers + 1
+        )
+        assertPayloadTooLarge(
+            kind: "roster member count",
+            maximum: DaveCoreSafetyLimits.maximumRosterMembers,
+            actual: tooManyUsers.count
+        ) {
+            try session.processProposals(Data([0x01]), recognizedUserIds: tooManyUsers)
+        }
+        assertPayloadTooLarge(
+            kind: "roster member count",
+            maximum: DaveCoreSafetyLimits.maximumRosterMembers,
+            actual: tooManyUsers.count
+        ) {
+            try session.processWelcome(Data([0x01]), recognizedUserIds: tooManyUsers)
+        }
+
+        let oversizedUserId = String(
+            repeating: "1",
+            count: DaveCoreSafetyLimits.maximumRecognizedUserIdBytes + 1
+        )
+        assertPayloadTooLarge(
+            kind: "recognized user ID",
+            maximum: DaveCoreSafetyLimits.maximumRecognizedUserIdBytes,
+            actual: oversizedUserId.utf8.count
+        ) {
+            try session.processProposals(Data([0x01]), recognizedUserIds: [oversizedUserId])
+        }
+        assertPayloadTooLarge(
+            kind: "recognized user ID",
+            maximum: DaveCoreSafetyLimits.maximumRecognizedUserIdBytes,
+            actual: oversizedUserId.utf8.count
+        ) {
+            try session.processWelcome(Data([0x01]), recognizedUserIds: [oversizedUserId])
+        }
+
+        let oversizedMediaFrame = Data(
+            repeating: 0x41,
+            count: DaveCoreSafetyLimits.maximumMediaFrameBytes + 1
+        )
+        let encryptor = try DaveEncryptor()
+        let decryptor = try DaveDecryptor()
+        encryptor.setPassthroughMode(true)
+        decryptor.transitionToPassthroughMode(true)
+
+        assertPayloadTooLarge(
+            kind: "media frame",
+            maximum: DaveCoreSafetyLimits.maximumMediaFrameBytes,
+            actual: oversizedMediaFrame.count
+        ) {
+            try encryptor.encrypt(mediaType: .audio, ssrc: 1, frame: oversizedMediaFrame)
+        }
+        assertPayloadTooLarge(
+            kind: "media frame",
+            maximum: DaveCoreSafetyLimits.maximumMediaFrameBytes,
+            actual: oversizedMediaFrame.count
+        ) {
+            try decryptor.decrypt(mediaType: .audio, encryptedFrame: oversizedMediaFrame)
+        }
+
+        // The rejection is side-effect free: ordinary passthrough remains
+        // available through the same objects after oversized input.
+        let ordinaryFrame = Data([0x01, 0x02, 0x03])
+        XCTAssertEqual(
+            try encryptor.encrypt(mediaType: .audio, ssrc: 1, frame: ordinaryFrame),
+            ordinaryFrame
+        )
+        XCTAssertEqual(
+            try decryptor.decrypt(mediaType: .audio, encryptedFrame: ordinaryFrame),
+            ordinaryFrame
+        )
     }
 
     /// Negative and extreme sizes must never be reinterpreted as enormous
@@ -221,5 +337,26 @@ final class NativeBoundaryFuzzTests: XCTestCase {
         // per-frame overhead, which must be reported rather than clamped away.
         XCTAssertGreaterThanOrEqual(encryptor.maxCiphertextByteSize(mediaType: .audio, frameSize: 0), 0)
         XCTAssertGreaterThanOrEqual(decryptor.maxPlaintextByteSize(mediaType: .audio, encryptedFrameSize: 0), 0)
+    }
+
+    private func assertPayloadTooLarge<T>(
+        kind expectedKind: String,
+        maximum expectedMaximum: Int,
+        actual expectedActual: Int,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ operation: () throws -> T
+    ) {
+        XCTAssertThrowsError(try operation(), file: file, line: line) { error in
+            guard let daveError = error as? DaveError else {
+                return XCTFail("Expected DaveError.payloadTooLarge, got: \(error)", file: file, line: line)
+            }
+            guard case .payloadTooLarge(let kind, let maximum, let actual) = daveError else {
+                return XCTFail("Expected DaveError.payloadTooLarge, got: \(error)", file: file, line: line)
+            }
+            XCTAssertEqual(kind, expectedKind, file: file, line: line)
+            XCTAssertEqual(maximum, expectedMaximum, file: file, line: line)
+            XCTAssertEqual(actual, expectedActual, file: file, line: line)
+        }
     }
 }
