@@ -57,6 +57,8 @@ the release candidate commit:
    in [MLS_INTEGRATION_FIXTURES.md](MLS_INTEGRATION_FIXTURES.md):
 
    ```sh
+   DEVELOPER_DIR="$(Scripts/select-native-xcode.sh)" || exit 1
+   export DEVELOPER_DIR
    export DAVE_NATIVE_WORK_DIR="$(mktemp -d)/build-root"
    Scripts/build-native-framework.sh --reference
    python3 Scripts/compare-native-frameworks.py "$DAVE_NATIVE_WORK_DIR/output/Dave.xcframework" Frameworks/Dave.xcframework
@@ -72,6 +74,29 @@ the release candidate commit:
    reproduce every file of the bundled framework, including the static archive.
    The consumer smoke test verifies that a fresh Swift package can link and run
    against the bundled framework.
+
+## Independent rebuild on GitHub Actions
+
+The `native-integration` job uses GitHub’s hosted Apple Silicon
+[`xcode-27` image](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md).
+The image and its default Xcode change over time. The job selects the exact
+Xcode version, Xcode build and macOS SDK build in [Native/versions.env](../Native/versions.env).
+If any pin is unavailable, stop release verification. Restore the pinned
+toolchain on a clean independent Mac or review a toolchain change and
+regenerate the reference before repeating the comparison.
+
+1. After approval to push, a pull request targeting `main` exercises the
+   workflow on the PR merge commit. Verify the actual candidate SHA separately
+   on a `main` push or with **Actions → CI → Run workflow** on the candidate
+   branch. [Manual runs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+   require the workflow with `workflow_dispatch` on the default branch.
+2. Match the summary commit to the candidate. Record the run URL, image
+   version, toolchain and both archive SHA-256 values. Require a successful
+   provenance check, a byte match for the entire XCFramework and explicit
+   passes for both native MLS loopback tests. These tests run without Discord.
+3. On comparison failure, the job retains the rebuilt framework as a diagnostic
+   artifact for two days. Investigate differences against the checked-in copy
+   before retrying. The workflow never replaces the reference or publishes a release.
 
 ## Tag and publish
 

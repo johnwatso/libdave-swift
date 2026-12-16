@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [ main ]
     tags: [ "*" ]
@@ -18,8 +19,9 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 20
     steps:
-      # v4.2.2, pinned to an immutable commit for supply-chain integrity.
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Verify bundled framework integrity and architecture
         run: Scripts/verify-native-provenance.sh
@@ -93,7 +95,9 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Test under AddressSanitizer
         env:
@@ -121,62 +125,85 @@ jobs:
         run: swift test --sanitize=thread -Xswiftc -DDAVE_DEFAULT_ACTOR_EXECUTOR
 
   native-integration:
-    env:
-      DAVE_REFERENCE_ROOT: ${{ github.workspace }}/.build/native-rebuild
-    # Captured Welcome bytes are bound to an ephemeral HPKE key package and
-    # cannot exercise a later checkout. Rebuild the pinned native inputs and
-    # use the resulting test-only external sender to generate a live,
-    # internally consistent five-member MLS session for the Swift wrapper.
-    runs-on: macos-26
+    # The shipped framework is the local reference. This fresh hosted VM
+    # independently rebuilds it from sources, without a dependency cache.
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Select pinned Xcode for the native reference build
+      - name: Select the exact Apple Silicon toolchain
+        shell: bash
         run: |
-          source Native/versions.env
-          for developer in /Applications/Xcode*.app/Contents/Developer; do
-            if [[ "$(DEVELOPER_DIR="$developer" xcodebuild -version | tail -n 1)" == "Build version $XCODE_BUILD_VERSION" ]]; then
-              echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
-              exit 0
-            fi
-          done
-          echo "::error::Missing Xcode $XCODE_VERSION ($XCODE_BUILD_VERSION)"
-          exit 1
+          developer="$(Scripts/select-native-xcode.sh)"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          echo "DAVE_NATIVE_WORK_DIR=$RUNNER_TEMP/dave-native" >> "$GITHUB_ENV"
 
-      - name: Test native framework comparison
-        run: python3 -m unittest discover -s Tests/Scripts -p 'test_*.py'
+      - name: Record host and verify the shipped reference
+        shell: bash
+        run: |
+          {
+            echo '### Native reproducibility'
+            echo '```text'
+            echo "Commit $GITHUB_SHA"
+            echo "Runner $RUNNER_ARCH, image ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            sw_vers
+            xcodebuild -version
+            echo "macOS SDK $(xcrun --sdk macosx --show-sdk-version) ($(xcrun --sdk macosx --show-sdk-build-version))"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          Scripts/verify-native-provenance.sh
+          python3 -m unittest discover -s Tests/Scripts -p 'test_*.py'
 
       - name: Rebuild pinned native framework and integration helper
+        env:
+          DAVE_NATIVE_JOBS: '3'
         run: Scripts/build-native-framework.sh --reference
 
-      # The checked-in framework is the binary Package.swift links for tests
-      # and downstream consumers. Bind those exact bytes to this clean rebuild
-      # before exercising the integration helper produced alongside it.
-      - name: Compare pinned rebuild with shipped framework
+      - name: Verify provenance and compare every framework entry
+        id: compare
+        shell: bash
         run: |
-          python3 Scripts/compare-native-frameworks.py \
-            "$DAVE_REFERENCE_ROOT/output/Dave.xcframework" \
-            Frameworks/Dave.xcframework
+          rebuilt="$DAVE_NATIVE_WORK_DIR/output/Dave.xcframework"
+          shipped=Frameworks/Dave.xcframework
+          {
+            echo '#### Archive SHA-256'
+            echo '```text'
+            shasum -a 256 "$shipped/macos-arm64/libdave_merged.a" "$rebuilt/macos-arm64/libdave_merged.a"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          DAVE_FRAMEWORK_ROOT="$rebuilt" Scripts/verify-native-provenance.sh
+          python3 Scripts/compare-native-frameworks.py "$rebuilt" "$shipped"
+          echo 'All XCFramework entries matched byte for byte.' >> "$GITHUB_STEP_SUMMARY"
 
-      # Keep failed comparisons inspectable without accepting the rebuild.
-      - name: Save pinned rebuild for byte comparison
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - name: Preserve a mismatched rebuild for inspection
+        if: failure() && steps.compare.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-rebuild
-          path: ${{ env.DAVE_REFERENCE_ROOT }}/output/Dave.xcframework/
+          name: native-rebuild-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dave-native/output/Dave.xcframework/
           retention-days: 2
+          if-no-files-found: error
 
-      - name: Verify shipped framework provenance
-        run: Scripts/verify-native-provenance.sh
-
-      - name: Run real MLS join, rekey, and media round trip against shipped framework
-        env:
-          DAVE_EXTERNAL_SENDER_HELPER: ${{ env.DAVE_REFERENCE_ROOT }}/build/integration/dave_external_sender_helper
+      - name: Exercise the shipped framework with the fresh native MLS helper
+        shell: bash
         run: |
+          export DAVE_EXTERNAL_SENDER_HELPER="$DAVE_NATIVE_WORK_DIR/build/integration/dave_external_sender_helper"
           test -x "$DAVE_EXTERNAL_SENDER_HELPER"
-          swift test --filter RuntimeMLSIntegrationTests
+          # Xcode 27.0's parallel xUnit report also lists skipped XCTest
+          # cases as successful. Require an explicit pass from each case.
+          report="$RUNNER_TEMP/native-tests.log"
+          swift test --disable-swift-testing --filter RuntimeMLSIntegrationTests 2>&1 | tee "$report"
+          for method in testMlsEstablishmentRekeysAndEncryptedAudioRoundTrip \
+                        testEarlyResetReplaysOneKeyPackageAndRecoveryBatchIsAtomic; do
+            if ! grep -Fq ".RuntimeMLSIntegrationTests $method]' passed (" "$report"; then
+              echo "::error::Missing or unsuccessful MLS test $method"
+              exit 1
+            fi
+          done
+          echo 'Native MLS establishment, rekey, media and recovery tests passed.' >> "$GITHUB_STEP_SUMMARY"
 
   verify-release-metadata:
     # A Swift package's release version is its Git tag. Refuse a release tag
@@ -186,7 +213,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Verify SemVer tag and changelog entry
         env:
