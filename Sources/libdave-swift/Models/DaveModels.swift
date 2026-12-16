@@ -169,7 +169,8 @@ public enum DaveRosterVerificationPolicy: String, Codable, Sendable {
 /// The defaults are intentionally generous for Discord voice calls while still
 /// preventing a malformed gateway payload from turning into an unbounded
 /// allocation or native parse attempt. Hosts with a known smaller deployment
-/// may lower them further.
+/// may lower them further. Values above ``DaveCoreSafetyLimits`` do not relax
+/// the non-configurable ceilings enforced by the public Core wrappers.
 public struct DaveCoordinatorLimits: Sendable, Equatable, Codable {
     public var maximumMlsPayloadBytes: Int {
         didSet { maximumMlsPayloadBytes = Self.positive(maximumMlsPayloadBytes) }
@@ -211,9 +212,9 @@ public struct DaveCoordinatorLimits: Sendable, Equatable, Codable {
     internal static let maximumDiagnosticEventBufferSize = 4_096
 
     public init(
-        maximumMlsPayloadBytes: Int = 1_048_576,
-        maximumRosterMembers: Int = 1_000,
-        maximumMediaFrameBytes: Int = 65_535,
+        maximumMlsPayloadBytes: Int = DaveCoreSafetyLimits.maximumMlsPayloadBytes,
+        maximumRosterMembers: Int = DaveCoreSafetyLimits.maximumRosterMembers,
+        maximumMediaFrameBytes: Int = DaveCoreSafetyLimits.maximumMediaFrameBytes,
         maximumTrackedTransitions: Int = 64,
         maximumPendingOutboundActions: Int = 64,
         mediaReadinessTimeout: TimeInterval = 10,
@@ -350,6 +351,24 @@ public enum DiscordDaveOutboundAction: Sendable, Equatable {
     case invalidCommitWelcome(UInt64)
 }
 
+/// An authoritative participant roster supplied by the host application.
+///
+/// The host must derive this snapshot from authenticated call state rather
+/// than untrusted MLS gateway metadata. `revision` must increase whenever that
+/// authoritative state changes. Reusing a revision is valid only for the same
+/// set of user IDs, which lets gateway retries remain idempotent. Install each
+/// snapshot with ``DaveSessionCoordinator/updateDiscordRecognizedRoster(_:)``
+/// before accepting gateway events that reference its revision.
+public struct DiscordDaveRosterSnapshot: Sendable, Equatable {
+    public let userIds: [String]
+    public let revision: UInt64
+
+    public init(userIds: [String], revision: UInt64) {
+        self.userIds = userIds
+        self.revision = revision
+    }
+}
+
 /// A gateway action kept in the coordinator's bounded outbox until the host
 /// acknowledges a successful WebSocket write. The identifier is stable across
 /// retries, so callers can resend the exact same bytes without re-running MLS.
@@ -366,12 +385,14 @@ public struct DiscordDaveOutboundActionEnvelope: Sendable, Equatable, Identifiab
 /// A DAVE/MLS gateway event that can be consumed by the coordinator's safe
 /// state-machine entry point. Transport-only downgrade handling remains the
 /// voice client's responsibility because libdave does not own RTP transport
-/// encryption.
+/// encryption. Proposal, Welcome, and Commit events must use the current
+/// authenticated host roster revision already installed on the coordinator;
+/// gateway roster metadata is not an authorization source.
 public enum DiscordDaveGatewayEvent: Sendable, Equatable {
     case externalSender(Data)
-    case proposals(Data, recognizedUserIds: [String])
-    case welcome(Data, transitionId: UInt64, recognizedUserIds: [String])
-    case commit(Data, transitionId: UInt64)
+    case proposals(Data, rosterRevision: UInt64)
+    case welcome(Data, transitionId: UInt64, rosterRevision: UInt64)
+    case commit(Data, transitionId: UInt64, rosterRevision: UInt64)
     case executeTransition(UInt64)
     /// Opcode 24's `transition_id` binds the prepared protocol context to the
     /// later Execute Transition. It must never be inferred from the MLS epoch.
@@ -488,6 +509,9 @@ public enum DaveError: Error, LocalizedError, Sendable {
     case externalSenderRequired
     case externalSenderConflict
     case transitionConflict(transitionId: UInt64)
+    case staleRosterRevision(current: UInt64, received: UInt64)
+    case rosterRevisionConflict(revision: UInt64)
+    case rosterRevisionUnavailable(current: UInt64?, requested: UInt64)
     case payloadTooLarge(kind: String, maximum: Int, actual: Int)
     case invalidMediaFrameSize(actual: Int, maximum: Int)
     case sessionFailed
@@ -537,6 +561,15 @@ public enum DaveError: Error, LocalizedError, Sendable {
             return "Conflicting Discord MLS external sender packages were received for the same session."
         case .transitionConflict(let transitionId):
             return "Conflicting DAVE gateway payloads were received for transition \(transitionId)."
+        case .staleRosterRevision(let current, let received):
+            return "Recognized roster revision \(received) is stale; the current revision is \(current)."
+        case .rosterRevisionConflict(let revision):
+            return "Recognized roster revision \(revision) was reused with a different participant set."
+        case .rosterRevisionUnavailable(let current, let requested):
+            if let current {
+                return "Recognized roster revision \(requested) is unavailable; install it before gateway processing (current revision: \(current))."
+            }
+            return "Recognized roster revision \(requested) is unavailable; install an authoritative roster before gateway processing."
         case .payloadTooLarge(let kind, let maximum, let actual):
             return "DAVE \(kind) payload is too large (\(actual) bytes; maximum \(maximum))."
         case .invalidMediaFrameSize(let actual, let maximum):
@@ -588,7 +621,8 @@ public enum DaveError: Error, LocalizedError, Sendable {
             return .externalSenderConflict
         case .invalidDiscordUserId, .invalidDiscordGroupId, .invalidAuthSessionId:
             return .invalidPayload
-        case .transitionConflict:
+        case .transitionConflict, .staleRosterRevision, .rosterRevisionConflict,
+             .rosterRevisionUnavailable:
             return .transitionConflict
         case .payloadTooLarge, .invalidMediaFrameSize:
             return .resourceLimitExceeded
@@ -659,7 +693,8 @@ public enum DaveError: Error, LocalizedError, Sendable {
             return .waitForExternalSender
         case .externalSenderConflict:
             return .recreateSession
-        case .transitionConflict:
+        case .transitionConflict, .staleRosterRevision, .rosterRevisionConflict,
+             .rosterRevisionUnavailable:
             return .recreateSession
         case .payloadTooLarge, .invalidMediaFrameSize:
             return .fatal

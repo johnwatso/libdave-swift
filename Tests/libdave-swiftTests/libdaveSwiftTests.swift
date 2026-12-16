@@ -281,7 +281,12 @@ final class libdaveSwiftTests: XCTestCase {
 
         // Attempt transition before configuration -> notConfigured error
         do {
-            try await coordinator.processDiscordTransition(.commit(Data([0, 1, 2])))
+            try await coordinator.processDiscordTransition(
+                .commit(
+                    Data([0, 1, 2]),
+                    rosterRevision: 1
+                )
+            )
             XCTFail("Should have thrown DaveError.notConfigured")
         } catch let error as DaveError {
             if case .notConfigured = error {
@@ -295,12 +300,18 @@ final class libdaveSwiftTests: XCTestCase {
 
         // Configure
         try await coordinator.configureForDiscordVoice(groupId: 1111, selfUserId: "111", protocolVersion: 1)
+        try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["111"], revision: 1))
 
         // Malformed native transitions fail closed. The exact original error
         // can be a handshake failure or a raced callback's sessionFailed, but
         // the postcondition is always a failed coordinator.
         do {
-            try await coordinator.processDiscordTransition(.welcome(Data([0, 1, 2]), recognizedUserIds: ["111"]))
+            try await coordinator.processDiscordTransition(
+                .welcome(
+                    Data([0, 1, 2]),
+                    rosterRevision: 1
+                )
+            )
             XCTFail("Malformed Welcome must be rejected")
         } catch let error as DaveError {
             switch error {
@@ -319,10 +330,16 @@ final class libdaveSwiftTests: XCTestCase {
         // A new session generation is required before consuming another
         // transition after failure.
         try await coordinator.recreateSessionState()
+        try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["111"], revision: 1))
 
         // Invalid Commit transition has the same fail-closed contract.
         do {
-            try await coordinator.processDiscordTransition(.commit(Data([0, 1, 2])))
+            try await coordinator.processDiscordTransition(
+                .commit(
+                    Data([0, 1, 2]),
+                    rosterRevision: 1
+                )
+            )
             XCTFail("Malformed Commit must be rejected")
         } catch let error as DaveError {
             switch error {
@@ -342,6 +359,7 @@ final class libdaveSwiftTests: XCTestCase {
     func testCoordinatorRejectsEmptyTransitions() async throws {
         let coordinator = DaveSessionCoordinator()
         try await coordinator.configureForDiscordVoice(groupId: 2222, selfUserId: "222", protocolVersion: 1)
+        try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["222"], revision: 1))
 
         func assertInvalidTransition(
             _ block: () async throws -> Void,
@@ -364,21 +382,36 @@ final class libdaveSwiftTests: XCTestCase {
         // Empty payloads are rejected before crossing into native code, so a
         // malformed/empty announcement can never wedge a native call.
         await assertInvalidTransition({
-            try await coordinator.processDiscordTransition(.commit(Data()))
+            try await coordinator.processDiscordTransition(
+                .commit(
+                    Data(),
+                    rosterRevision: 1
+                )
+            )
         }, "empty commit")
         var diagnostics = await coordinator.getDiagnostics()
         XCTAssertEqual(diagnostics.handshakeState, .failed)
         try await coordinator.recreateSessionState()
+        try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["222"], revision: 1))
 
         await assertInvalidTransition({
-            try await coordinator.processDiscordTransition(.welcome(Data(), recognizedUserIds: ["222"]))
+            try await coordinator.processDiscordTransition(
+                .welcome(
+                    Data(),
+                    rosterRevision: 1
+                )
+            )
         }, "empty welcome")
         diagnostics = await coordinator.getDiagnostics()
         XCTAssertEqual(diagnostics.handshakeState, .failed)
         try await coordinator.recreateSessionState()
+        try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["222"], revision: 1))
 
         await assertInvalidTransition({
-            _ = try await coordinator.processProposals(Data(), recognizedUserIds: ["222"])
+            _ = try await coordinator.processProposals(
+                Data(),
+                rosterRevision: 1
+            )
         }, "empty proposals")
         diagnostics = await coordinator.getDiagnostics()
         XCTAssertEqual(diagnostics.handshakeState, .initialized)
@@ -683,10 +716,12 @@ final class libdaveSwiftTests: XCTestCase {
     func testHighLevelInvalidTransitionRecoveryEmitsGatewayActions() async throws {
         let coordinator = DaveSessionCoordinator()
         try await coordinator.configureForDiscordVoice(groupId: 4444, selfUserId: "444", protocolVersion: 1)
+        try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["444"], revision: 1))
 
         let result = try await coordinator.processDiscordCommitForOutbound(
             Data(),
             transitionId: 88,
+            rosterRevision: 1,
             recoveryTimeout: 0.5
         )
 

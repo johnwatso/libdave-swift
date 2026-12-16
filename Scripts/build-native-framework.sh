@@ -38,6 +38,12 @@ elif ! git -C "${source_dir}" apply --unidiff-zero --reverse --check "${patch_fi
   exit 1
 fi
 
+# OpenSSL embeds a build date in libcrypto. Use the pinned commit time and
+# rebuild dependencies rather than accepting objects from an older cache.
+export SOURCE_DATE_EPOCH="$(git -C "${source_dir}" show -s --format=%ct HEAD)"
+export VCPKG_KEEP_ENV_VARS=SOURCE_DATE_EPOCH
+export VCPKG_BINARY_SOURCES=clear
+export ZERO_AR_DATE=1
 vcpkg_dir="${source_dir}/cpp/vcpkg"
 if [[ ! -x "${vcpkg_dir}/vcpkg" ]]; then
   "${vcpkg_dir}/bootstrap-vcpkg.sh" -disableMetrics

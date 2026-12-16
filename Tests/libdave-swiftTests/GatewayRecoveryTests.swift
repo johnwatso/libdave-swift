@@ -32,7 +32,14 @@ final class GatewayRecoveryTests: XCTestCase {
         for useGateway in [true, false] {
             let coordinator = DaveSessionCoordinator(limits: .init(maximumTrackedTransitions: 1))
             try await coordinator.configureForDiscordVoice(groupId: 21, selfUserId: "22", protocolVersion: 1)
-            let recovery = try await coordinator.consumeDiscordGatewayEvent(.commit(Data(), transitionId: 123))
+            try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["22"], revision: 1))
+            let recovery = try await coordinator.consumeDiscordGatewayEvent(
+                .commit(
+                    Data(),
+                    transitionId: 123,
+                    rosterRevision: 1
+                )
+            )
             XCTAssertEqual(recovery.pendingActions.count, 1)
             if useGateway {
                 let result = try await coordinator.consumeDiscordGatewayEvent(.executeTransition(124))
@@ -54,13 +61,27 @@ final class GatewayRecoveryTests: XCTestCase {
     func testValidationFailuresKeepTheirClassification() async throws {
         let payload = Data(repeating: 0, count: 5)
         let cases: [(DiscordDaveGatewayEvent, DaveFailureCode)] = [
-            (.welcome(payload, transitionId: 1, recognizedUserIds: ["22"]), .resourceLimitExceeded),
-            (.commit(payload, transitionId: 2), .resourceLimitExceeded),
-            (.welcome(Data([1]), transitionId: 3, recognizedUserIds: ["0"]), .invalidPayload)
+            (
+                .welcome(
+                    payload,
+                    transitionId: 1,
+                    rosterRevision: 1
+                ),
+                .resourceLimitExceeded
+            ),
+            (
+                .commit(
+                    payload,
+                    transitionId: 2,
+                    rosterRevision: 1
+                ),
+                .resourceLimitExceeded
+            )
         ]
         for (event, expected) in cases {
             let coordinator = DaveSessionCoordinator(limits: .init(maximumMlsPayloadBytes: 4))
             try await coordinator.configureForDiscordVoice(groupId: 21, selfUserId: "22", protocolVersion: 1)
+            try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["22"], revision: 1))
             do {
                 _ = try await coordinator.consumeDiscordGatewayEvent(event)
                 XCTFail("Expected validation failure")
@@ -71,6 +92,17 @@ final class GatewayRecoveryTests: XCTestCase {
                 XCTAssertEqual(diagnostics.lastFailure?.origin, .wrapper)
                 XCTAssertEqual(diagnostics.recentEvents.last?.failure, diagnostics.lastFailure)
             }
+        }
+
+        let coordinator = DaveSessionCoordinator()
+        try await coordinator.configureForDiscordVoice(groupId: 21, selfUserId: "22", protocolVersion: 1)
+        do {
+            try await coordinator.updateDiscordRecognizedRoster(
+                .init(userIds: ["0"], revision: 1)
+            )
+            XCTFail("Expected invalid roster user ID")
+        } catch let error as DaveError {
+            XCTAssertEqual(error.failureCode, .invalidPayload)
         }
     }
 }

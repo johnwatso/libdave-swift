@@ -5,8 +5,52 @@ import Foundation
 struct DaveRoster {
     private(set) var userIds: [String] = []
     private(set) var signatures: [String: Data] = [:]
-    var recognized: Set<String> = []
+    private(set) var recognized: Set<String>?
+    private var recognizedUserIds: [String]?
+    private(set) var recognizedRevision: UInt64?
     private(set) var unrecognized: [String] = []
+
+    func validate(_ snapshot: DiscordDaveRosterSnapshot) throws {
+        guard let recognizedRevision, let recognized else { return }
+        guard snapshot.revision >= recognizedRevision else {
+            throw DaveError.staleRosterRevision(
+                current: recognizedRevision,
+                received: snapshot.revision
+            )
+        }
+        if snapshot.revision == recognizedRevision,
+           Set(snapshot.userIds) != recognized {
+            throw DaveError.rosterRevisionConflict(revision: snapshot.revision)
+        }
+    }
+
+    mutating func accept(_ snapshot: DiscordDaveRosterSnapshot) throws {
+        try validate(snapshot)
+        recognized = Set(snapshot.userIds)
+        recognizedUserIds = snapshot.userIds
+        recognizedRevision = snapshot.revision
+    }
+
+    var currentSnapshot: DiscordDaveRosterSnapshot? {
+        guard let recognizedUserIds, let recognizedRevision else { return nil }
+        return .init(userIds: recognizedUserIds, revision: recognizedRevision)
+    }
+
+    func snapshot(for revision: UInt64) throws -> DiscordDaveRosterSnapshot {
+        guard let recognizedRevision, let recognizedUserIds else {
+            throw DaveError.rosterRevisionUnavailable(current: nil, requested: revision)
+        }
+        guard revision >= recognizedRevision else {
+            throw DaveError.staleRosterRevision(current: recognizedRevision, received: revision)
+        }
+        guard revision == recognizedRevision else {
+            throw DaveError.rosterRevisionUnavailable(
+                current: recognizedRevision,
+                requested: revision
+            )
+        }
+        return .init(userIds: recognizedUserIds, revision: recognizedRevision)
+    }
 
     mutating func replace(_ ids: [UInt64], signature: (UInt64) -> Data?) {
         userIds = ids.map(String.init)
@@ -37,7 +81,7 @@ struct DaveRoster {
     }
 
     mutating func verify(selfUserId: String?, policy: DaveRosterVerificationPolicy) throws {
-        guard !recognized.isEmpty else {
+        guard let recognized else {
             unrecognized = []
             return
         }

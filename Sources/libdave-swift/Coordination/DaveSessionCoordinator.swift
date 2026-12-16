@@ -7,6 +7,7 @@ public actor DaveSessionCoordinator {
         let kind: DaveTransitionKind
         let didApply: Bool
         let outboundRatchet: DaveKeyRatchet?
+        let ratchetGeneration: UInt64?
     }
 
     /// Label of the dedicated queue, also used by the test that verifies actor
@@ -51,6 +52,10 @@ public actor DaveSessionCoordinator {
     /// already have advanced to a staged future epoch.
     private var activeOutboundRatchet: DaveKeyRatchet?
     private var activeTransitionId: UInt64?
+    /// Ratchet generations are allocated locally after native MLS advances.
+    /// Gateway-controlled transition IDs are handles, not ordering evidence.
+    private var ratchetGenerationCounter: UInt64 = 0
+    private var activeRatchetGeneration: UInt64?
     /// One decryptor per remote user, created lazily on first decrypt and kept
     /// in step with the MLS roster after each applied welcome/commit.
     private var decryptors: [String: DaveDecryptor] = [:]
@@ -176,6 +181,8 @@ public actor DaveSessionCoordinator {
         encryptor = nil
         activeOutboundRatchet = nil
         activeTransitionId = nil
+        ratchetGenerationCounter = 0
+        activeRatchetGeneration = nil
         decryptors.removeAll()
         assignedSsrcs.removeAll()
         transitions = DaveTransitionStore()
@@ -251,8 +258,8 @@ public actor DaveSessionCoordinator {
     ///
     /// This legacy, low-level entry point has no Discord transition ID, so it
     /// cannot defer outbound activation until Execute. Prefer
-    /// ``processDiscordWelcomeForOutbound(_:transitionId:recognizedUserIds:recoveryTimeout:)``,
-    /// ``processDiscordCommitForOutbound(_:transitionId:recoveryTimeout:)``, or
+    /// ``processDiscordWelcomeForOutbound(_:transitionId:rosterRevision:recoveryTimeout:)``,
+    /// ``processDiscordCommitForOutbound(_:transitionId:rosterRevision:recoveryTimeout:)``, or
     /// ``consumeDiscordGatewayEvent(_:)`` for production voice clients.
     /// - Parameter transition: The welcome or commit transition data.
     @available(
@@ -262,9 +269,22 @@ public actor DaveSessionCoordinator {
     )
     public func processDiscordTransition(_ transition: DiscordTransition) throws {
         do {
-            let processed = try processMlsTransition(transition)
-            guard processed.didApply, let ratchet = processed.outboundRatchet else { return }
-            activateOutboundRatchet(ratchet, transitionId: nil, reason: "legacy \(processed.kind.rawValue) processing")
+            try ensureAcceptingGatewayEvents()
+            guard session != nil, selfUserId != nil else { throw DaveError.notConfigured }
+            let recognizedRoster = try roster.snapshot(for: transition.rosterRevision)
+            let processed = try processMlsTransition(
+                transition,
+                recognizedRoster: recognizedRoster
+            )
+            guard processed.didApply,
+                  let ratchet = processed.outboundRatchet,
+                  let ratchetGeneration = processed.ratchetGeneration else { return }
+            activateOutboundRatchet(
+                ratchet,
+                ratchetGeneration: ratchetGeneration,
+                transitionId: nil,
+                reason: "legacy \(processed.kind.rawValue) processing"
+            )
             // The old API cannot associate the update with Execute. Fail closed
             // after activation rather than falsely claiming media is ready.
             beginMediaReadinessWait(reason: "Legacy \(processed.kind.rawValue) applied; transition ID was not supplied")
@@ -322,12 +342,32 @@ public actor DaveSessionCoordinator {
         lastTransitionTimestamp = Date()
     }
 
-    /// Processes Discord MLS proposals and returns the commit/welcome payload
-    /// action to send back through the voice gateway.
+    /// Installs the current roster from authenticated host call state.
+    ///
+    /// Gateway events may only reference the installed revision; they cannot
+    /// replace this authorization baseline. Revisions must increase whenever
+    /// the authoritative participant set changes.
+    public func updateDiscordRecognizedRoster(
+        _ snapshot: DiscordDaveRosterSnapshot
+    ) throws {
+        try ensureAcceptingGatewayEvents()
+        guard session != nil, selfUserId != nil else { throw DaveError.notConfigured }
+        try validateDiscordUserIds(snapshot.userIds)
+        try roster.accept(snapshot)
+        do {
+            try verifyCurrentRoster()
+        } catch {
+            failClosed(error, context: "Recognized roster update")
+            throw error
+        }
+    }
+
+    /// Processes Discord MLS proposals against the installed authenticated
+    /// host roster and returns the commit/welcome payload action to send back.
     @discardableResult
     public func processDiscordProposalsForOutbound(
         _ proposals: Data,
-        recognizedUserIds: [String]
+        rosterRevision: UInt64
     ) throws -> DiscordDaveTransitionResult {
         emit(
             .gatewayEventReceived,
@@ -335,35 +375,43 @@ public actor DaveSessionCoordinator {
             payloadByteCount: proposals.count,
             detail: "proposals"
         )
-        let commitWelcome = try processProposals(proposals, recognizedUserIds: recognizedUserIds)
+        let commitWelcome = try processProposals(
+            proposals,
+            rosterRevision: rosterRevision
+        )
         return makeDiscordResult(actions: [.mlsCommitWelcome(commitWelcome)])
     }
 
-    /// Processes a Discord Welcome transition and returns either transition-ready
-    /// or a complete invalid-transition recovery action set.
+    /// Processes a Discord Welcome against the current authenticated host
+    /// roster and returns transition-ready or invalid-transition recovery.
     @discardableResult
     public func processDiscordWelcomeForOutbound(
         _ welcome: Data,
         transitionId: UInt64,
-        recognizedUserIds: [String],
+        rosterRevision: UInt64,
         recoveryTimeout: TimeInterval? = nil
     ) throws -> DiscordDaveTransitionResult {
         try processOutboundTransition(
-            .welcome(welcome, recognizedUserIds: recognizedUserIds),
+            .welcome(welcome, rosterRevision: rosterRevision),
             transitionId: transitionId,
             recoveryTimeout: recoveryTimeout
         )
     }
 
-    /// Processes a Discord Commit transition and returns either transition-ready
-    /// or a complete invalid-transition recovery action set.
+    /// Processes a Discord Commit against the current authenticated host
+    /// roster and returns transition-ready or invalid-transition recovery.
     @discardableResult
     public func processDiscordCommitForOutbound(
         _ commit: Data,
         transitionId: UInt64,
+        rosterRevision: UInt64,
         recoveryTimeout: TimeInterval? = nil
     ) throws -> DiscordDaveTransitionResult {
-        try processOutboundTransition(.commit(commit), transitionId: transitionId, recoveryTimeout: recoveryTimeout)
+        try processOutboundTransition(
+            .commit(commit, rosterRevision: rosterRevision),
+            transitionId: transitionId,
+            recoveryTimeout: recoveryTimeout
+        )
     }
 
     /// Both message types share the same replay, activation and recovery rules.
@@ -374,9 +422,12 @@ public actor DaveSessionCoordinator {
     ) throws -> DiscordDaveTransitionResult {
         let kind: DaveTransitionKind
         let payload: Data
+        let rosterRevision: UInt64
         switch transition {
-        case .welcome(let data, _): (kind, payload) = (.welcome, data)
-        case .commit(let data): (kind, payload) = (.commit, data)
+        case .welcome(let data, let revision):
+            (kind, payload, rosterRevision) = (.welcome, data, revision)
+        case .commit(let data, let revision):
+            (kind, payload, rosterRevision) = (.commit, data, revision)
         }
         emit(
             .gatewayEventReceived, outcome: .observed, transitionId: transitionId,
@@ -385,16 +436,28 @@ public actor DaveSessionCoordinator {
         let key = DaveLedgerKey(kind: kind, transitionId: transitionId, payload: payload)
         do {
             try ensureAcceptingGatewayEvents()
+            guard session != nil, selfUserId != nil else { throw DaveError.notConfigured }
+            let recognizedRoster = try roster.snapshot(for: rosterRevision)
             try validateMlsPayload(payload, kind: kind.rawValue)
-            if let cached = cachedLedgerResult(for: key, payload: payload) { return cached }
+            if let cached = cachedLedgerResult(
+                for: key,
+                payload: payload,
+                recognizedRoster: recognizedRoster
+            ) { return cached }
             if transitions.hasConflictingMLSKind(kind, id: transitionId) {
                 throw DaveError.transitionConflict(transitionId: transitionId)
             }
             try ensureTransitionLedgerCapacity(for: key)
-            let processed = try processMlsTransition(transition)
-            if processed.didApply, let ratchet = processed.outboundRatchet {
+            let processed = try processMlsTransition(
+                transition,
+                recognizedRoster: recognizedRoster
+            )
+            if processed.didApply,
+               let ratchet = processed.outboundRatchet,
+               let ratchetGeneration = processed.ratchetGeneration {
                 let executeAlreadySeen = try stageOutboundTransition(
                     id: transitionId, ratchet: ratchet, source: kind,
+                    ratchetGeneration: ratchetGeneration,
                     protocolVersion: pendingProtocolVersion ?? protocolVersion
                 )
                 // Initialization has no Ready/Execute exchange. Ordinary IDs
@@ -411,7 +474,13 @@ public actor DaveSessionCoordinator {
                 }
             }
             let actions: [DiscordDaveOutboundAction] = transitionId == 0 ? [] : [.transitionReady(transitionId)]
-            storeLedgerResult(key: key, payload: payload, actions: actions, recoveryHint: .none)
+            storeLedgerResult(
+                key: key,
+                payload: payload,
+                recognizedRoster: recognizedRoster,
+                actions: actions,
+                recoveryHint: .none
+            )
             return makeDiscordResult(actions: actions)
         } catch let error as DaveError where error.recoveryHint == .sendInvalidCommitWelcome {
             return try recoverDiscordInvalidTransition(transitionId: transitionId, timeout: recoveryTimeout)
@@ -450,6 +519,12 @@ public actor DaveSessionCoordinator {
         let hint: DaveRecoveryHint
         if activeTransitionId == transitionId {
             // A replay of the live context must never create an early Execute.
+            hint = .none
+        } else if let generation = transitions.ratchetGeneration(for: transitionId),
+                  let activeRatchetGeneration,
+                  generation <= activeRatchetGeneration {
+            // This ID once named a real ratchet, but a newer generation is
+            // active. Never turn its delayed Execute into a fresh placeholder.
             hint = .none
         } else if transitions.staged[transitionId]?.outboundRatchet != nil {
             activateStagedTransition(transitionId, reason: "execute transition \(transitionId)")
@@ -543,10 +618,12 @@ public actor DaveSessionCoordinator {
                         reason: "Could not prepare key ratchet for protocol transition"
                     )
                 }
+                let ratchetGeneration = try allocateRatchetGeneration()
                 let executeAlreadySeen = try stageOutboundTransition(
                     id: transitionId,
                     ratchet: ratchet,
                     source: .prepareEpoch,
+                    ratchetGeneration: ratchetGeneration,
                     protocolVersion: protocolVersion
                 )
                 if executeAlreadySeen {
@@ -622,7 +699,11 @@ public actor DaveSessionCoordinator {
         timeout: TimeInterval? = nil
     ) throws -> DiscordDaveTransitionResult {
         let cachedExternalSender = externalSenderData
+        let recognizedRoster = roster.currentSnapshot
         try recreateSessionState()
+        if let recognizedRoster {
+            try roster.accept(recognizedRoster)
+        }
 
         var actions: [DiscordDaveOutboundAction] = [.invalidCommitWelcome(transitionId)]
         if let cachedExternalSender {
@@ -882,7 +963,7 @@ public actor DaveSessionCoordinator {
             // native MLS when callers use this low-level helper directly.
             return
         }
-        session.setExternalSender(externalSender)
+        try session.setExternalSender(externalSender)
         if let failure = session.takeLastMLSFailure() {
             let reason = "\(failure.source): \(failure.reason)"
             externalSenderState = .rejected
@@ -929,19 +1010,19 @@ public actor DaveSessionCoordinator {
     }
 
     /// Processes MLS proposals and generates commit/welcome messages.
-    public func processProposals(_ proposals: Data, recognizedUserIds: [String]) throws -> Data {
+    public func processProposals(
+        _ proposals: Data,
+        rosterRevision: UInt64
+    ) throws -> Data {
         try ensureAcceptingGatewayEvents()
         guard let session = session else {
             throw DaveError.notConfigured
         }
+        let recognizedRoster = try roster.snapshot(for: rosterRevision)
         guard !proposals.isEmpty else {
             throw DaveError.invalidTransition(message: "Proposals payload was empty")
         }
         try validateMlsPayload(proposals, kind: "proposals")
-        try validateDiscordUserIds(recognizedUserIds)
-        // Discord supplies the expected participants here as well as with a
-        // Welcome; keep the verification baseline current either way.
-        roster.recognized = Set(recognizedUserIds)
         let result: Data?
         let nativeFailure: (source: String, reason: String)?
         if let injectedFailure = nextProposalFailureForTesting {
@@ -949,7 +1030,10 @@ public actor DaveSessionCoordinator {
             result = nil
             nativeFailure = injectedFailure
         } else {
-            result = session.processProposals(proposals, recognizedUserIds: recognizedUserIds)
+            result = try session.processProposals(
+                proposals,
+                recognizedUserIds: recognizedRoster.userIds
+            )
             // The bundled library delivers this callback synchronously. Drain
             // it even if native also returned bytes: a reported MLS failure is
             // terminal for this session and output from that call is unsafe.
@@ -1058,27 +1142,39 @@ public actor DaveSessionCoordinator {
                 recoveryHint: result.recoveryHint
             )
 
-        case .proposals(let proposals, let recognizedUserIds):
+        case .proposals(let proposals, let rosterRevision):
+            try ensureAcceptingGatewayEvents()
+            let recognizedRoster = try roster.snapshot(for: rosterRevision)
             try validateMlsPayload(proposals, kind: "proposals")
             key = DaveLedgerKey(kind: .proposals, transitionId: nil, payload: proposals)
-            if let cached = cachedLedgerResult(for: key, payload: proposals) {
+            if let cached = cachedLedgerResult(
+                for: key,
+                payload: proposals,
+                recognizedRoster: recognizedRoster
+            ) {
                 return makeGatewayResult(for: key, fallback: cached)
             }
             try ensureTransitionLedgerCapacity(for: key)
-            result = try processDiscordProposalsForOutbound(proposals, recognizedUserIds: recognizedUserIds)
+            result = try processDiscordProposalsForOutbound(
+                proposals,
+                rosterRevision: rosterRevision
+            )
             storeLedgerResult(
                 key: key,
                 payload: proposals,
+                recognizedRoster: recognizedRoster,
                 actions: result.outboundActions,
                 recoveryHint: result.recoveryHint
             )
 
-        case .welcome(let welcome, let transitionId, let recognizedUserIds):
+        case .welcome(let welcome, let transitionId, let rosterRevision):
+            try ensureAcceptingGatewayEvents()
+            let recognizedRoster = try roster.snapshot(for: rosterRevision)
             key = DaveLedgerKey(kind: .welcome, transitionId: transitionId, payload: welcome)
             result = try processDiscordWelcomeForOutbound(
                 welcome,
                 transitionId: transitionId,
-                recognizedUserIds: recognizedUserIds
+                rosterRevision: rosterRevision
             )
             // Invalid-transition recovery recreates the session and therefore
             // clears its normal high-level ledger entry. Reinsert the emitted
@@ -1088,18 +1184,26 @@ public actor DaveSessionCoordinator {
                 storeLedgerResult(
                     key: key,
                     payload: welcome,
+                    recognizedRoster: recognizedRoster,
                     actions: result.outboundActions,
                     recoveryHint: result.recoveryHint
                 )
             }
 
-        case .commit(let commit, let transitionId):
+        case .commit(let commit, let transitionId, let rosterRevision):
+            try ensureAcceptingGatewayEvents()
+            let recognizedRoster = try roster.snapshot(for: rosterRevision)
             key = DaveLedgerKey(kind: .commit, transitionId: transitionId, payload: commit)
-            result = try processDiscordCommitForOutbound(commit, transitionId: transitionId)
+            result = try processDiscordCommitForOutbound(
+                commit,
+                transitionId: transitionId,
+                rosterRevision: rosterRevision
+            )
             if transitions.ledger[key] == nil {
                 storeLedgerResult(
                     key: key,
                     payload: commit,
+                    recognizedRoster: recognizedRoster,
                     actions: result.outboundActions,
                     recoveryHint: result.recoveryHint
                 )
@@ -1187,8 +1291,11 @@ public actor DaveSessionCoordinator {
 
     /// Test-only accessor for the recognized-participant baseline that roster
     /// verification compares against.
-    internal func setRecognizedRosterForTesting(_ userIds: [String]) {
-        roster.recognized = Set(userIds)
+    internal func setRecognizedRosterForTesting(
+        _ userIds: [String],
+        revision: UInt64 = 0
+    ) {
+        try? roster.accept(.init(userIds: userIds, revision: revision))
     }
 
     /// Makes the next proposal call behave like a synchronous native MLS
@@ -1317,7 +1424,10 @@ public actor DaveSessionCoordinator {
 
     // MARK: - Private Helpers
 
-    private func processMlsTransition(_ transition: DiscordTransition) throws -> ProcessedMlsTransition {
+    private func processMlsTransition(
+        _ transition: DiscordTransition,
+        recognizedRoster: DiscordDaveRosterSnapshot
+    ) throws -> ProcessedMlsTransition {
         try ensureAcceptingGatewayEvents()
         guard let session, let selfUserId else {
             throw DaveError.notConfigured
@@ -1327,13 +1437,15 @@ public actor DaveSessionCoordinator {
         lastTransitionTimestamp = Date()
 
         switch transition {
-        case .welcome(let welcomeData, let recognizedUserIds):
+        case .welcome(let welcomeData, _):
             guard !welcomeData.isEmpty else {
                 throw DaveError.invalidTransition(message: "Welcome payload was empty")
             }
             try validateMlsPayload(welcomeData, kind: "welcome")
-            try validateDiscordUserIds(recognizedUserIds)
-            guard let welcomeResult = session.processWelcome(welcomeData, recognizedUserIds: recognizedUserIds) else {
+            guard let welcomeResult = try session.processWelcome(
+                welcomeData,
+                recognizedUserIds: recognizedRoster.userIds
+            ) else {
                 throw DaveError.handshakeFailed(reason: "Welcome processing failed\(nativeFailureSuffix(session))")
             }
             guard let ratchet = session.getKeyRatchet(userId: selfUserId) else {
@@ -1347,11 +1459,11 @@ public actor DaveSessionCoordinator {
             // transition API retains prior receive context for in-flight media.
             let members = welcomeResult.rosterMemberIds
             try validateRosterCount(members.count)
-            roster.recognized = Set(recognizedUserIds)
             try applyRoster(members) {
                 welcomeResult.getRosterMemberSignature(rosterId: $0)
             }
             synchronizeDecryptorsForCurrentRoster()
+            let ratchetGeneration = try allocateRatchetGeneration()
             appliedTransitionCount &+= 1
             handshakeState = .ready
             lastMlsError = nil
@@ -1362,14 +1474,19 @@ public actor DaveSessionCoordinator {
                 payloadByteCount: welcomeData.count,
                 detail: "roster \(members.count)"
             )
-            return ProcessedMlsTransition(kind: .welcome, didApply: true, outboundRatchet: ratchet)
+            return ProcessedMlsTransition(
+                kind: .welcome,
+                didApply: true,
+                outboundRatchet: ratchet,
+                ratchetGeneration: ratchetGeneration
+            )
 
-        case .commit(let commitData):
+        case .commit(let commitData, _):
             guard !commitData.isEmpty else {
                 throw DaveError.invalidTransition(message: "Commit payload was empty")
             }
             try validateMlsPayload(commitData, kind: "commit")
-            let commitResult = session.processCommit(commitData)
+            let commitResult = try session.processCommit(commitData)
             if commitResult.isFailed {
                 throw DaveError.handshakeFailed(reason: "Commit processing failed\(nativeFailureSuffix(session))")
             }
@@ -1379,7 +1496,12 @@ public actor DaveSessionCoordinator {
                 lastMlsError = nil
                 lastRecoveryAction = .processCommit
                 emit(.commitProcessed, outcome: .observed, payloadByteCount: commitData.count, detail: "ignored")
-                return ProcessedMlsTransition(kind: .commit, didApply: false, outboundRatchet: nil)
+                return ProcessedMlsTransition(
+                    kind: .commit,
+                    didApply: false,
+                    outboundRatchet: nil,
+                    ratchetGeneration: nil
+                )
             }
             guard let ratchet = session.getKeyRatchet(userId: selfUserId) else {
                 throw DaveError.ratchetFailed(userId: selfUserId, reason: "Could not retrieve key ratchet after commit")
@@ -1392,6 +1514,7 @@ public actor DaveSessionCoordinator {
                 commitResult.getRosterMemberSignature(rosterId: $0)
             }
             synchronizeDecryptorsForCurrentRoster()
+            let ratchetGeneration = try allocateRatchetGeneration()
             appliedTransitionCount &+= 1
             handshakeState = .ready
             lastMlsError = nil
@@ -1402,8 +1525,21 @@ public actor DaveSessionCoordinator {
                 payloadByteCount: commitData.count,
                 detail: "roster \(roster.userIds.count)"
             )
-            return ProcessedMlsTransition(kind: .commit, didApply: true, outboundRatchet: ratchet)
+            return ProcessedMlsTransition(
+                kind: .commit,
+                didApply: true,
+                outboundRatchet: ratchet,
+                ratchetGeneration: ratchetGeneration
+            )
         }
+    }
+
+    private func allocateRatchetGeneration() throws -> UInt64 {
+        guard ratchetGenerationCounter < UInt64.max else {
+            throw DaveError.invalidState(message: "Outbound ratchet generation exhausted")
+        }
+        ratchetGenerationCounter += 1
+        return ratchetGenerationCounter
     }
 
     /// Stages a future outbound ratchet while preserving the currently active
@@ -1412,6 +1548,7 @@ public actor DaveSessionCoordinator {
         id: UInt64,
         ratchet: DaveKeyRatchet,
         source: DaveTransitionKind,
+        ratchetGeneration: UInt64,
         protocolVersion: UInt16
     ) throws -> Bool {
         let existing = transitions.staged[id]
@@ -1423,7 +1560,8 @@ public actor DaveSessionCoordinator {
         }
         let executeSeen = existing?.executeSeen ?? false
         stage(.init(
-            outboundRatchet: ratchet, protocolVersion: protocolVersion,
+            outboundRatchet: ratchet, ratchetGeneration: ratchetGeneration,
+            protocolVersion: protocolVersion,
             source: source, executeSeen: executeSeen
         ), id: id)
         lastRecoveryAction = .stageTransition
@@ -1433,7 +1571,8 @@ public actor DaveSessionCoordinator {
 
     private func stageExecuteBeforeMls(_ id: UInt64) {
         stage(.init(
-            outboundRatchet: nil, protocolVersion: pendingProtocolVersion ?? protocolVersion,
+            outboundRatchet: nil, ratchetGeneration: nil,
+            protocolVersion: pendingProtocolVersion ?? protocolVersion,
             source: .execute, executeSeen: true
         ), id: id)
     }
@@ -1449,7 +1588,14 @@ public actor DaveSessionCoordinator {
 
     @discardableResult
     private func activateStagedTransition(_ transitionId: UInt64, reason: String) -> Bool {
-        guard let staged = transitions.staged[transitionId], let ratchet = staged.outboundRatchet else {
+        guard let staged = transitions.staged[transitionId],
+              let ratchet = staged.outboundRatchet,
+              let ratchetGeneration = staged.ratchetGeneration else {
+            return false
+        }
+        guard activeRatchetGeneration.map({ ratchetGeneration > $0 }) ?? true else {
+            transitions.removeStaged(transitionId)
+            pendingTransitionId = transitions.stagedIDs.first
             return false
         }
         guard let encryptor else {
@@ -1464,6 +1610,7 @@ public actor DaveSessionCoordinator {
         encryptor.setKeyRatchet(ratchet)
         activeOutboundRatchet = ratchet
         activeTransitionId = transitionId
+        activeRatchetGeneration = ratchetGeneration
         // A later MLS Commit/Welcome with initialization ID zero consumes the
         // sole-member-reset authorization immediately. Once it has installed
         // a ratchet, a future replay must be handled by the ordinary active
@@ -1477,6 +1624,7 @@ public actor DaveSessionCoordinator {
         }
         pendingEpoch = nil
         transitions.markActivated(transitionId)
+        transitions.retireStagedRatchets(olderThan: ratchetGeneration)
         pendingTransitionId = transitions.stagedIDs.first
         setMediaReady(true, reason: reason)
         readiness.clear()
@@ -1492,9 +1640,11 @@ public actor DaveSessionCoordinator {
     /// staged `Execute Transition` path above.
     private func activateOutboundRatchet(
         _ ratchet: DaveKeyRatchet,
+        ratchetGeneration: UInt64,
         transitionId: UInt64?,
         reason: String
     ) {
+        guard activeRatchetGeneration.map({ ratchetGeneration > $0 }) ?? true else { return }
         guard let encryptor else {
             failClosed(
                 reason: "No encryptor available to activate legacy transition",
@@ -1506,14 +1656,24 @@ public actor DaveSessionCoordinator {
         encryptor.setKeyRatchet(ratchet)
         activeOutboundRatchet = ratchet
         activeTransitionId = transitionId
+        activeRatchetGeneration = ratchetGeneration
+        transitions.retireStagedRatchets(olderThan: ratchetGeneration)
+        pendingTransitionId = transitions.stagedIDs.first
         setMediaReady(false, reason: reason)
         lastRecoveryAction = .activateTransition
         lastTransitionTimestamp = Date()
     }
 
-    private func cachedLedgerResult(for key: DaveLedgerKey, payload: Data?) -> DiscordDaveTransitionResult? {
+    private func cachedLedgerResult(
+        for key: DaveLedgerKey,
+        payload: Data?,
+        recognizedRoster: DiscordDaveRosterSnapshot? = nil
+    ) -> DiscordDaveTransitionResult? {
         guard let entry = transitions.ledger[key] else { return nil }
-        guard entry.payloadDigest == DaveLedgerKey.digest(payload) else {
+        guard entry.inputDigest == DaveLedgerKey.digest(
+            payload,
+            recognizedRoster: recognizedRoster
+        ) else {
             failClosed(
                 reason: "Conflicting replay ledger entry for \(key.kind.rawValue)",
                 code: .transitionConflict, origin: .wrapper
@@ -1545,14 +1705,20 @@ public actor DaveSessionCoordinator {
     }
 
     private func storeLedgerResult(
-        key: DaveLedgerKey, payload: Data?, actions: [DiscordDaveOutboundAction], recoveryHint: DaveRecoveryHint
+        key: DaveLedgerKey,
+        payload: Data?,
+        recognizedRoster: DiscordDaveRosterSnapshot? = nil,
+        actions: [DiscordDaveOutboundAction],
+        recoveryHint: DaveRecoveryHint
     ) {
         guard handshakeState != .failed else { return }
         // Execute is nonthrowing. A reservation failure has already revoked
         // the session, which result construction reports to the host.
         do { try ensureTransitionLedgerCapacity(for: key) } catch { return }
         transitions.store(.init(
-            payloadDigest: DaveLedgerKey.digest(payload), actions: actions, recoveryHint: recoveryHint,
+            inputDigest: DaveLedgerKey.digest(payload, recognizedRoster: recognizedRoster),
+            actions: actions,
+            recoveryHint: recoveryHint,
             outboundActionIDs: transitions.ledger[key]?.outboundActionIDs ?? []
         ), for: key)
     }
@@ -1637,10 +1803,10 @@ public actor DaveSessionCoordinator {
     /// encryption exists to surface, so it is always recorded and reported;
     /// ``DaveRosterVerificationPolicy`` decides whether it also stops media.
     ///
-    /// A roster is only checked once the host has supplied a recognized list
-    /// (Discord sends one with a Welcome). Before that — most importantly when
-    /// this client created the group itself — there is nothing to compare
-    /// against, and treating every member as unrecognized would be noise.
+    /// A roster is only checked once the host has supplied an authoritative
+    /// snapshot. Before that — most importantly when this client created the
+    /// group itself — there is nothing to compare against. An explicit empty
+    /// snapshot is still authoritative and recognizes no remote members.
     internal func applyRoster(
         _ rosterMemberIds: [UInt64],
         signature: @Sendable (UInt64) -> Data?
@@ -1661,7 +1827,7 @@ public actor DaveSessionCoordinator {
 
     private func verifyCurrentRoster() throws {
         defer {
-            if !roster.recognized.isEmpty {
+            if roster.recognized != nil {
                 let count = roster.unrecognized.count
                 let rejected = count > 0 && limits.unrecognizedRosterMemberPolicy == .failClosed
                 let detail = count == 0 ? "\(roster.userIds.count) members, all recognized"
@@ -1750,6 +1916,8 @@ public actor DaveSessionCoordinator {
         encryptor = nil
         activeOutboundRatchet = nil
         activeTransitionId = nil
+        ratchetGenerationCounter = 0
+        activeRatchetGeneration = nil
         decryptors.removeAll()
         assignedSsrcs.removeAll()
         // Ledger entries and queued bytes are bound to the revoked generation.

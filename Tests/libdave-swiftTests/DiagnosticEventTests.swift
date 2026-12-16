@@ -72,7 +72,16 @@ final class DiagnosticEventTests: XCTestCase {
         // A recognisable byte pattern: if any of it were retained, it would
         // show up in the encoded trace.
         let marker = Data(repeating: 0xAB, count: 64)
-        _ = try? await coordinator.consumeDiscordGatewayEvent(.commit(marker, transitionId: 3))
+        try await coordinator.updateDiscordRecognizedRoster(
+            .init(userIds: ["424242424242424242"], revision: 1)
+        )
+        _ = try? await coordinator.consumeDiscordGatewayEvent(
+            .commit(
+                marker,
+                transitionId: 3,
+                rosterRevision: 1
+            )
+        )
 
         let diagnostics = await coordinator.getDiagnostics()
         let encoded = try JSONEncoder().encode(diagnostics.recentEvents)
@@ -426,6 +435,9 @@ final class DiagnosticEventTests: XCTestCase {
             .externalSenderRequired,
             .externalSenderConflict,
             .transitionConflict(transitionId: 1),
+            .staleRosterRevision(current: 2, received: 1),
+            .rosterRevisionConflict(revision: 2),
+            .rosterRevisionUnavailable(current: 1, requested: 2),
             .unrecognizedRosterMembers(userIds: ["1"]),
             .payloadTooLarge(kind: "k", maximum: 1, actual: 2),
             .mediaNotReady,

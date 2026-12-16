@@ -65,7 +65,7 @@ final class NativeCallbackContractTests: XCTestCase {
             let session = try DaveSession(authSessionId: nil) { _, _ in recorder.record() }
             recorder.native { session.initialize(version: 1, groupId: 42, selfUserId: "424242424242424242") }
             // Malformed external-sender bytes reliably trigger the failure path.
-            recorder.native { session.setExternalSender(Data([0x01, 0x02, 0x03, 0x04, 0x05])) }
+            try recorder.native { try session.setExternalSender(Data([0x01, 0x02, 0x03, 0x04, 0x05])) }
             recorder.ownerAlive = false
         }
 

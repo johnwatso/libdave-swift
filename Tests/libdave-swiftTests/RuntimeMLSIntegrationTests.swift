@@ -16,6 +16,8 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         let userC = "9012901290129012"
         let initialUsers = [userA, userB]
         let rekeyedUsers = [userA, userB, userC]
+        let initialRoster = DiscordDaveRosterSnapshot(userIds: initialUsers, revision: 1)
+        let rekeyedRoster = DiscordDaveRosterSnapshot(userIds: rekeyedUsers, revision: 2)
         let helper = try makeHelper(groupId: groupId)
         defer { helper.stop() }
 
@@ -30,12 +32,14 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         _ = try await sessionA.registerDiscordExternalSender(externalSender, publishInitialKeyPackage: false)
         _ = try await sessionB.registerDiscordExternalSender(externalSender, publishInitialKeyPackage: false)
         _ = try await sessionC.registerDiscordExternalSender(externalSender, publishInitialKeyPackage: false)
+        try await sessionA.updateDiscordRecognizedRoster(initialRoster)
+        try await sessionB.updateDiscordRecognizedRoster(initialRoster)
 
         let keyPackageB = try await sessionB.getMarshalledKeyPackage()
         let proposal = try helper.exchange(command: "KEY_PACKAGE", payload: keyPackageB, response: "PROPOSAL")
         let proposalResult = try await sessionA.processDiscordProposalsForOutbound(
             proposal,
-            recognizedUserIds: initialUsers
+            rosterRevision: initialRoster.revision
         )
         guard case .mlsCommitWelcome(let commitWelcome) = proposalResult.outboundActions.first else {
             return XCTFail("proposal processing did not produce a combined commit/welcome")
@@ -47,11 +51,15 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
 
         // Transition zero is Discord's initialization transition. Both sides
         // activate their newly established ratchets immediately.
-        let committed = try await sessionA.processDiscordCommitForOutbound(commit, transitionId: 0)
+        let committed = try await sessionA.processDiscordCommitForOutbound(
+            commit,
+            transitionId: 0,
+            rosterRevision: initialRoster.revision
+        )
         let welcomed = try await sessionB.processDiscordWelcomeForOutbound(
             welcome,
             transitionId: 0,
-            recognizedUserIds: initialUsers
+            rosterRevision: initialRoster.revision
         )
         XCTAssertTrue(committed.mediaReady)
         XCTAssertTrue(welcomed.mediaReady)
@@ -87,15 +95,18 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
             payload: keyPackageC,
             response: "REKEY_PROPOSAL"
         )
+        try await sessionA.updateDiscordRecognizedRoster(rekeyedRoster)
+        try await sessionB.updateDiscordRecognizedRoster(rekeyedRoster)
+        try await sessionC.updateDiscordRecognizedRoster(rekeyedRoster)
         let rekeyProposalResult = try await sessionA.processDiscordProposalsForOutbound(
             rekeyProposal,
-            recognizedUserIds: rekeyedUsers
+            rosterRevision: rekeyedRoster.revision
         )
         // Every existing member receives the proposal before the sender's
         // commit, even though only the designated sender publishes artifacts.
         _ = try await sessionB.processDiscordProposalsForOutbound(
             rekeyProposal,
-            recognizedUserIds: rekeyedUsers
+            rosterRevision: rekeyedRoster.revision
         )
         guard case .mlsCommitWelcome(let rekeyCommitWelcome) = rekeyProposalResult.outboundActions.first else {
             return XCTFail("re-key proposal did not produce a combined commit/welcome")
@@ -105,12 +116,20 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         let rekeyCommit = try helper.readPayload(named: "REKEY_COMMIT")
         let rekeyWelcome = try helper.readPayload(named: "REKEY_WELCOME")
 
-        let stagedA = try await sessionA.processDiscordCommitForOutbound(rekeyCommit, transitionId: 1)
-        let stagedB = try await sessionB.processDiscordCommitForOutbound(rekeyCommit, transitionId: 1)
+        let stagedA = try await sessionA.processDiscordCommitForOutbound(
+            rekeyCommit,
+            transitionId: 1,
+            rosterRevision: rekeyedRoster.revision
+        )
+        let stagedB = try await sessionB.processDiscordCommitForOutbound(
+            rekeyCommit,
+            transitionId: 1,
+            rosterRevision: rekeyedRoster.revision
+        )
         let stagedC = try await sessionC.processDiscordWelcomeForOutbound(
             rekeyWelcome,
             transitionId: 1,
-            recognizedUserIds: rekeyedUsers
+            rosterRevision: rekeyedRoster.revision
         )
         // Existing members retain the prior epoch's active media ratchets
         // during a staged re-key. The joining member has no prior epoch and
@@ -154,6 +173,7 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         var members: [(userId: String, session: DaveSessionCoordinator)] = [
             (userA, sessionA), (userB, sessionB), (userC, sessionC)
         ]
+        var delayedExecuteMembers: [(userId: String, session: DaveSessionCoordinator)] = []
         var previousAuthenticator = rekeyedAuthenticatorA
         for arrival in arrivals {
             let joinerSession = DaveSessionCoordinator()
@@ -172,10 +192,18 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
                 response: "ADD_PROPOSAL"
             )
             var committerCommitWelcome: Data?
+            let arrivalRoster = DiscordDaveRosterSnapshot(
+                userIds: expectedUsers.sorted(),
+                revision: arrival.transitionId + 1
+            )
+            for member in members {
+                try await member.session.updateDiscordRecognizedRoster(arrivalRoster)
+            }
+            try await joinerSession.updateDiscordRecognizedRoster(arrivalRoster)
             for member in members {
                 let result = try await member.session.processDiscordProposalsForOutbound(
                     addProposal,
-                    recognizedUserIds: expectedUsers.sorted()
+                    rosterRevision: arrivalRoster.revision
                 )
                 guard case .mlsCommitWelcome(let commitWelcome) = result.outboundActions.first else {
                     return XCTFail("\(member.userId) did not answer transition \(arrival.transitionId) proposals")
@@ -191,7 +219,8 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
             for member in members {
                 let staged = try await member.session.processDiscordCommitForOutbound(
                     addCommit,
-                    transitionId: arrival.transitionId
+                    transitionId: arrival.transitionId,
+                    rosterRevision: arrivalRoster.revision
                 )
                 if case .invalidCommitWelcome = staged.outboundActions.first {
                     return XCTFail("\(member.userId) rejected commit \(arrival.transitionId)")
@@ -200,9 +229,21 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
             _ = try await joinerSession.processDiscordWelcomeForOutbound(
                 addWelcome,
                 transitionId: arrival.transitionId,
-                recognizedUserIds: expectedUsers.sorted()
+                rosterRevision: arrivalRoster.revision
             )
             members.append((arrival.joiner, joinerSession))
+
+            // Leave transition 2 staged while native MLS advances through
+            // transition 3. Its delayed Execute must never replace the newer
+            // active ratchet, including for the member that joins in 3.
+            if arrival.transitionId == 2 {
+                delayedExecuteMembers = members
+                for member in members {
+                    let diagnostics = await member.session.getDiagnostics()
+                    XCTAssertTrue(diagnostics.pendingTransitionIds.contains(2))
+                }
+                continue
+            }
 
             var authenticators: [Data] = []
             for member in members {
@@ -215,6 +256,17 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
             XCTAssertNotEqual(authenticators.first, previousAuthenticator)
             XCTAssertEqual(Set(authenticators).count, 1, "every member must share epoch \(arrival.transitionId + 1)")
             previousAuthenticator = authenticators.first
+
+            for member in delayedExecuteMembers {
+                let delayed = await member.session.executeDiscordTransition(2)
+                XCTAssertEqual(
+                    delayed.diagnostics.activeTransitionId,
+                    arrival.transitionId,
+                    "delayed Execute must not roll \(member.userId) back to transition 2"
+                )
+                XCTAssertFalse(delayed.diagnostics.pendingTransitionIds.contains(2))
+                XCTAssertEqual(Set(delayed.rosterUserIds), expectedUsers)
+            }
 
             let frameFromC = try await sessionC.encryptDiscordAudioFrame(plaintext, ssrc: 43)
             for member in members where member.userId != userC {
@@ -231,6 +283,7 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         let sender = try helper.readPayload(named: "EXTERNAL_SENDER")
         let coordinator = DaveSessionCoordinator(limits: .init(maximumPendingOutboundActions: 1))
         try await coordinator.configureForDiscordVoice(groupId: groupId, selfUserId: "22", protocolVersion: 1)
+        try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["22"], revision: 1))
         let initial = try await coordinator.consumeDiscordGatewayEvent(.externalSender(sender))
         let initialID = try XCTUnwrap(initial.pendingActions.first?.id)
         await coordinator.acknowledgeDiscordGatewayAction(initialID)
@@ -252,7 +305,14 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
 
         // Invalid transition recovery needs two slots for the notification
         // and fresh key package. Neither may escape on a one-slot outbox.
-        let failed = try await coordinator.consumeDiscordGatewayEvent(.commit(Data(), transitionId: 92))
+        try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["22"], revision: 1))
+        let failed = try await coordinator.consumeDiscordGatewayEvent(
+            .commit(
+                Data(),
+                transitionId: 92,
+                rosterRevision: 1
+            )
+        )
         XCTAssertEqual(failed.diagnostics.handshakeState, .failed)
         XCTAssertEqual(failed.diagnostics.lastFailure?.code, .resourceLimitExceeded)
         XCTAssertEqual(failed.diagnostics.lastRecoveryAction, .failClosed)

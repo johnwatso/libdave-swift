@@ -41,6 +41,16 @@ should be surfaced. Set
 `DaveCoordinatorLimits.unrecognizedRosterMemberPolicy` to `.failClosed` to stop
 media instead of only reporting it.
 
+Before every Proposal, Welcome, or Commit, install a
+`DiscordDaveRosterSnapshot` derived from authenticated host call state. Do not
+populate it from the MLS gateway message being checked. Install it with
+`updateDiscordRecognizedRoster(_:)`, then let gateway events reference only its
+revision. Increase that revision whenever the authoritative participant set
+changes; stale, unavailable, and conflicting revisions are rejected before
+native MLS state is applied. An empty snapshot is authoritative and permits no
+remote members. Reinstall the current snapshot after resetting or recreating a
+coordinator session.
+
 ## Scope
 
 Report issues in the Swift wrapper, the bundled `Dave.xcframework`, its build/provenance metadata, or the integration guidance. Vulnerabilities in an embedded upstream component should also be reported to that component's maintainers; include the package version and framework checksum so the affected artifact can be identified.

@@ -75,11 +75,21 @@ let registered = try await coordinator.consumeDiscordGatewayEvent(
 )
 try await deliver(registered)
 
+// Build this from authenticated host call state, not MLS gateway metadata.
+// Increase the revision whenever the authoritative participant set changes,
+// install it before gateway processing, and reference its revision from every
+// Proposal, Welcome, and Commit.
+let recognizedRoster = DiscordDaveRosterSnapshot(
+    userIds: rosterSnowflakeIDs,
+    revision: rosterRevision
+)
+try await coordinator.updateDiscordRecognizedRoster(recognizedRoster)
+
 let transition = try await coordinator.consumeDiscordGatewayEvent(
     .welcome(
         welcomeBytes,
         transitionId: transitionID,
-        recognizedUserIds: rosterSnowflakeIDs
+        rosterRevision: recognizedRoster.revision
     )
 )
 try await deliver(transition)

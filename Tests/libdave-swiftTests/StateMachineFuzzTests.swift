@@ -141,18 +141,40 @@ final class StateMachineFuzzTests: XCTestCase {
                 case 0:
                     event = .externalSender(randomPayload(&generator))
                 case 1:
+                    try? await coordinator.updateDiscordRecognizedRoster(
+                        .init(
+                            userIds: ["424242424242424242", "515151515151515151"],
+                            revision: UInt64(step)
+                        )
+                    )
                     event = .proposals(
                         randomPayload(&generator),
-                        recognizedUserIds: ["424242424242424242", "515151515151515151"]
+                        rosterRevision: UInt64(step)
                     )
                 case 2:
+                    try? await coordinator.updateDiscordRecognizedRoster(
+                        .init(
+                            userIds: ["424242424242424242"],
+                            revision: UInt64(step)
+                        )
+                    )
                     event = .welcome(
                         randomPayload(&generator),
                         transitionId: transitionId,
-                        recognizedUserIds: ["424242424242424242"]
+                        rosterRevision: UInt64(step)
                     )
                 case 3:
-                    event = .commit(randomPayload(&generator), transitionId: transitionId)
+                    try? await coordinator.updateDiscordRecognizedRoster(
+                        .init(
+                            userIds: ["424242424242424242"],
+                            revision: UInt64(step)
+                        )
+                    )
+                    event = .commit(
+                        randomPayload(&generator),
+                        transitionId: transitionId,
+                        rosterRevision: UInt64(step)
+                    )
                 case 4:
                     event = .executeTransition(transitionId)
                 case 5:

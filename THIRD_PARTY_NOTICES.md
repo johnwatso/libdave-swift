@@ -60,6 +60,22 @@ libdave's generic persisted-key backend on Apple platforms and removes
 test-only dependency resolution from the production native manifest; it is
 validated against the pinned source before application.
 
-Before committing a refreshed artifact, copy the verified output into
-`Frameworks/Dave.xcframework`, rerun the default provenance verifier, and update
-this file if any recorded input or digest changed.
+The build uses the pinned libdave commit time for OpenSSL's build date.
+OpenSSL also embeds absolute paths for its module and engine directories.
+A checkout at another path may therefore produce a different archive.
+The reference build uses the macOS CI runner's checkout path.
+
+CI compares every shipped file with the reference build before running MLS
+integration against the checked-in library. To reproduce the comparison, run
+
+```sh
+python3 Scripts/compare-native-frameworks.py \
+  .build/native-rebuild/output/Dave.xcframework Frameworks/Dave.xcframework
+```
+
+When refreshing the library, review changes to the pinned sources and build
+scripts first. Inspect any mismatch using the native-rebuild artifact from
+that exact CI run. Verify the candidate with `DAVE_FRAMEWORK_ROOT` before
+copying the reviewed output to `Frameworks/Dave.xcframework`. Rerun the default
+provenance verifier and require a second, independent CI build to match every
+byte. Update this file if any recorded input or digest changed.

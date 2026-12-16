@@ -130,15 +130,34 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
+      - name: Test native framework comparison
+        run: python3 -m unittest discover -s Tests/Scripts -p 'test_*.py'
+
       - name: Rebuild pinned native framework and integration helper
         run: Scripts/build-native-framework.sh
 
-      - name: Verify rebuilt framework provenance
-        env:
-          DAVE_FRAMEWORK_ROOT: ${{ github.workspace }}/.build/native-rebuild/output/Dave.xcframework
+      # The checked-in framework is the binary Package.swift links for tests
+      # and downstream consumers. Bind those exact bytes to this clean rebuild
+      # before exercising the integration helper produced alongside it.
+      - name: Compare pinned rebuild with shipped framework
+        run: |
+          python3 Scripts/compare-native-frameworks.py \
+            .build/native-rebuild/output/Dave.xcframework \
+            Frameworks/Dave.xcframework
+
+      # Keep failed comparisons inspectable without accepting the rebuild.
+      - name: Save pinned rebuild for byte comparison
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-rebuild
+          path: .build/native-rebuild/output/Dave.xcframework/
+          retention-days: 2
+
+      - name: Verify shipped framework provenance
         run: Scripts/verify-native-provenance.sh
 
-      - name: Run real MLS join, rekey, and media round trip
+      - name: Run real MLS join, rekey, and media round trip against shipped framework
         env:
           DAVE_EXTERNAL_SENDER_HELPER: ${{ github.workspace }}/.build/native-rebuild/build/integration/dave_external_sender_helper
         run: |
