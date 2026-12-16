@@ -50,7 +50,8 @@ the release candidate commit:
    This validates checksums, pinned build metadata, the `arm64` slice, and the
    embedded OpenSSL version. If the framework changed, rebuild it with
    `Scripts/build-native-framework.sh` and update the inventory, licenses, and
-   SBOM together.
+   SBOM together. Follow the [reference build procedure](../THIRD_PARTY_NOTICES.md#rebuilding)
+   since the OpenSSL archive records the build location.
 
 5. Rebuild the immutable native inputs and run the live MLS loopback described
    in [MLS_INTEGRATION_FIXTURES.md](MLS_INTEGRATION_FIXTURES.md):
@@ -64,8 +65,10 @@ the release candidate commit:
    This is required for changes to MLS transitions, rosters, ratchets, or media.
    A disposable real Voice-channel run remains valuable for gateway integration
    changes that the external-sender protocol does not model.
-6. Confirm the CI build-and-test job has passed for the exact candidate SHA.
-   Its consumer smoke test verifies that a fresh Swift package can link and run
+6. Confirm the CI build-and-test, sanitizers and native-integration jobs have
+   passed for the exact candidate SHA. The native job must independently
+   reproduce every file of the bundled framework, including the static archive.
+   The consumer smoke test verifies that a fresh Swift package can link and run
    against the bundled framework.
 
 ## Tag and publish
