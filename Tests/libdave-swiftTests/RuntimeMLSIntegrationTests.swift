@@ -122,6 +122,16 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         let rekeyCommit = try helper.readPayload(named: "REKEY_COMMIT")
         let rekeyWelcome = try helper.readPayload(named: "REKEY_WELCOME")
 
+        // Execute can arrive before a Commit on a live, already keyed session.
+        // The previous generation must stop immediately at that boundary.
+        let early = await sessionB.executeDiscordTransition(1)
+        XCTAssertEqual(early.recoveryHint, .retryLater)
+        XCTAssertFalse(early.mediaReady)
+        do {
+            _ = try await sessionB.encryptDiscordAudioFrame(plaintext, ssrc: 43)
+            XCTFail("early Execute authorized stale media")
+        } catch DaveError.mediaNotReady {}
+
         let stagedA = try await sessionA.processDiscordCommitForOutbound(
             rekeyCommit,
             transitionId: 1,
@@ -142,6 +152,7 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         // therefore remains blocked until Execute.
         XCTAssertTrue(stagedA.mediaReady)
         XCTAssertTrue(stagedB.mediaReady)
+        XCTAssertEqual(stagedB.diagnostics.activeTransitionId, 1)
         XCTAssertFalse(stagedC.mediaReady)
 
         let executedA = await sessionA.executeDiscordTransition(1)

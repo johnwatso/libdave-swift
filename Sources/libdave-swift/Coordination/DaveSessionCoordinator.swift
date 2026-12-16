@@ -538,9 +538,9 @@ public actor DaveSessionCoordinator {
             hint = .none
         } else {
             stageExecuteBeforeMls(transitionId)
-            if activeOutboundRatchet == nil {
-                beginMediaReadinessWait(reason: "Execute Transition \(transitionId) arrived before MLS was ready")
-            }
+            // Execute ends authorization to send under the previous epoch.
+            // The cached ratchet must not imply readiness while MLS catches up.
+            beginMediaReadinessWait(reason: "Execute Transition \(transitionId) arrived before MLS was ready")
             hint = .retryLater
         }
 
@@ -1648,8 +1648,13 @@ public actor DaveSessionCoordinator {
         transitions.markActivated(transitionId)
         transitions.retireStagedRatchets(olderThan: ratchetGeneration)
         pendingTransitionId = transitions.stagedIDs.first
-        setMediaReady(true, reason: reason)
-        readiness.clear()
+        // An unrelated activation cannot satisfy an unmatched Execute.
+        if transitions.staged.values.contains(where: { $0.executeSeen && $0.outboundRatchet == nil }) {
+            beginMediaReadinessWait(reason: "Awaiting MLS for another Execute")
+        } else {
+            setMediaReady(true, reason: reason)
+            readiness.clear()
+        }
         lastRecoveryAction = .activateTransition
         lastTransitionTimestamp = Date()
         emit(.transitionActivated, outcome: .activated, transitionId: transitionId, detail: reason)
