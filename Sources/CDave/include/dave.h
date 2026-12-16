@@ -547,6 +547,8 @@ DAVE_EXPORT void daveEncryptorGetStats(DAVEEncryptorHandle encryptor,
                                        DAVEEncryptorStats* stats);
 
 
+
+
 /*******************************************************************************
  * Decryptor
  ******************************************************************************/

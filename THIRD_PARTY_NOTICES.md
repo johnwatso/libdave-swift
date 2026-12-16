@@ -12,7 +12,7 @@ The committed `Dave.xcframework` is built from immutable inputs by
 | Platform/slice | macOS `arm64` only (`macos-arm64`) |
 | Deployment target | macOS 26.0 |
 | Static archive | `macos-arm64/libdave_merged.a` |
-| Archive SHA-256 | `f83079a354aa6ba00d68da155c21382a672e26fc4c4198a04392c577e7ec7e0d` |
+| Archive SHA-256 | `746b835261a2a1f2aa25076589ed2d616d9021d42f41a4002774d99be446f975` |
 | Compiler | Xcode 26.6 (17F113) |
 
 Verify every bundled file, its pinned inputs, architecture, and embedded

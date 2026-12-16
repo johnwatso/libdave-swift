@@ -84,4 +84,13 @@ archive="${framework_dir}/macos-arm64/libdave_merged.a"
 [[ "$(lipo "${archive}" -archs)" == "arm64" ]]
 strings "${archive}" | grep -F "OpenSSL 3.0.7 1 Nov 2022" >/dev/null
 
+if [[ -z "${DAVE_FRAMEWORK_ROOT:-}" ]]; then
+  digest="$(shasum -a 256 "${archive}" | cut -d' ' -f1)"
+  grep -Fxq "| Archive SHA-256 | \`${digest}\` |" "${repository_root}/THIRD_PARTY_NOTICES.md" || {
+    echo "Archive SHA-256 in THIRD_PARTY_NOTICES.md is stale" >&2
+    exit 1
+  }
+  cmp "${repository_root}/Sources/CDave/include/dave.h" "${framework_dir}/macos-arm64/Headers/dave/dave.h"
+fi
+
 echo "Native framework provenance and integrity verified"
