@@ -21,6 +21,7 @@ public final class DaveDecryptor {
 
     /// Creates a new media frame decryptor.
     public init() throws {
+        DaveLogger.installNativeSink()
         guard let handle = daveDecryptorCreate() else {
             throw DaveError.decryptorCreationFailed
         }
@@ -63,11 +64,17 @@ public final class DaveDecryptor {
     ///   - encryptedFrame: The encrypted frame bytes.
     /// - Returns: The decrypted plaintext frame bytes.
     public func decrypt(mediaType: DaveMediaType, encryptedFrame: Data) throws -> Data {
-        try DaveCoreInputValidator.validateMediaFrame(encryptedFrame)
+        guard encryptedFrame.count <= DaveCoreSafetyLimits.maximumCiphertextBytes else {
+            throw DaveError.payloadTooLarge(kind: "ciphertext", maximum: DaveCoreSafetyLimits.maximumCiphertextBytes,
+                                            actual: encryptedFrame.count)
+        }
         // Cheap no-op unless a recent transition parked a ratchet; this is what
         // releases them once their window has passed on a steady media path.
         retiredRatchets.prune()
         let maxCapacity = maxPlaintextByteSize(mediaType: mediaType, encryptedFrameSize: encryptedFrame.count)
+        guard (0...DaveCoreSafetyLimits.maximumCiphertextBytes).contains(maxCapacity) else {
+            throw DaveError.invalidState(message: "Invalid native plaintext capacity")
+        }
         var plaintextData = Data(count: maxCapacity)
         var bytesWritten: Int = 0
 
@@ -91,6 +98,13 @@ public final class DaveDecryptor {
             throw DaveError.decryptionFailed(reason: DaveDecryptorResultCode(result))
         }
 
+        guard (0...maxCapacity).contains(bytesWritten) else {
+            throw DaveError.invalidState(message: "Invalid native plaintext length")
+        }
+        guard bytesWritten <= DaveCoreSafetyLimits.maximumMediaFrameBytes else {
+            throw DaveError.payloadTooLarge(kind: "media frame", maximum: DaveCoreSafetyLimits.maximumMediaFrameBytes,
+                                            actual: bytesWritten)
+        }
         // Return a right-sized, zero-based copy (see note in DaveEncryptor).
         return Data(plaintextData.prefix(bytesWritten))
     }

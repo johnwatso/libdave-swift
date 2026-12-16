@@ -184,6 +184,7 @@ public final class DaveSession {
     ///   - authSessionId: Identifier used to manage persistent key lifetimes.
     ///   - onMLSFailure: Callback invoked when an MLS failure occurs.
     public init(authSessionId: String? = nil, onMLSFailure: @escaping @Sendable (String, String) -> Void) throws {
+        DaveLogger.installNativeSink()
         // The native backend interpolates this id into a key-store filename.
         // Validate before it can escape the identity directory.
         if let authSessionId {
@@ -312,6 +313,9 @@ public final class DaveSession {
                 free(ptr)
             }
         }
+        guard !cStrings.contains(where: { $0 == nil }) else {
+            throw DaveError.invalidState(message: "Could not allocate native roster")
+        }
         var cStringsPtr = cStrings.map { UnsafePointer<CChar>($0) }
 
         proposals.withUnsafeBytes { proposalsBuffer in
@@ -366,6 +370,9 @@ public final class DaveSession {
             for ptr in cStrings {
                 free(ptr)
             }
+        }
+        guard !cStrings.contains(where: { $0 == nil }) else {
+            throw DaveError.invalidState(message: "Could not allocate native roster")
         }
         var cStringsPtr = cStrings.map { UnsafePointer<CChar>($0) }
 

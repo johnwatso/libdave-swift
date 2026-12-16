@@ -4,6 +4,16 @@ All notable changes to `libdave-swift` are documented here. The version is the
 SemVer Git tag (for example, `1.3.1`); `Package.swift` intentionally does not
 carry a second, independently mutable version number.
 
+## [5.0.0]
+
+Candidate for Swift 6 on Apple Silicon macOS 26+. See the README for the new gateway call sequence.
+
+- Install an authenticated participant snapshot before MLS processing. Proposal, Welcome and Commit now require its revision, including the low-level Discord transition helpers. Exhaustive error switches must cover stale, conflicting and unavailable revisions.
+- The strict policy pauses media on departure until a verified replacement epoch activates. Internal epoch-one and invalid-transition recovery preserve authorization. Explicit reset or configuration clears it and disables passthrough.
+- Only a newer native generation may activate. Ignored commits trigger recovery. Rebuilding an active encryptor throws to avoid restarting its nonce. Rejoin with fresh MLS state instead.
+- Core bounds payloads and roster strings. The 65,535-byte plaintext ceiling allows separate native ciphertext overhead. Native stdout tracing is disabled by default. Opt-in sinks receive sensitive data and must remain private.
+- The bundled reference archive comes from the pinned macOS rebuild. CI checks all bytes and a five-member MLS loopback with signed removal. The native toolchain and absolute work path remain pinned.
+
 ## [4.0.1] - 2026-12-15
 
 Supports Apple Silicon Macs running macOS 26 or later. Requires Swift 6.

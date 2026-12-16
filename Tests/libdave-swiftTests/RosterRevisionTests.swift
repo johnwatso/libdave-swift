@@ -117,4 +117,45 @@ final class RosterRevisionTests: XCTestCase {
             XCTAssertEqual(revision, 7)
         }
     }
+
+    func testRapidDeparturesCannotReauthorizeAnOldEpochOrExtendItsDeadline() async throws {
+        let session = DaveSessionCoordinator(limits: .init(unrecognizedRosterMemberPolicy: .failClosed))
+        try await session.configureForDiscordVoice(groupId: 700, selfUserId: "11", protocolVersion: 1)
+        try await session.updateDiscordRecognizedRoster(.init(userIds: ["11", "22", "33"], revision: 1))
+        try await session.applyRoster([11, 22, 33]) { _ in Data([1]) }
+        try await session.updateDiscordRecognizedRoster(.init(userIds: ["11", "33"], revision: 2))
+        let paused = await session.getDiagnostics()
+        XCTAssertEqual(paused.watchdog.state, .pending)
+        for revision in 3...64 {
+            let ids = revision.isMultiple(of: 2) ? ["11", "22", "33"] : ["11"]
+            try await session.updateDiscordRecognizedRoster(.init(userIds: ids, revision: UInt64(revision)))
+        }
+        let latest = await session.getDiagnostics()
+        XCTAssertNotEqual(latest.handshakeState, .failed)
+        XCTAssertEqual(latest.watchdog.startedAt, paused.watchdog.startedAt)
+        XCTAssertFalse(latest.mediaReady)
+        do {
+            try await session.applyRosterDelta([44]) { _ in Data([2]) }
+            XCTFail("A pending removal must not authorize an unrelated addition")
+        } catch DaveError.unrecognizedRosterMembers(let ids) { XCTAssertEqual(ids, ["44"]) }
+        await session.reset()
+        do {
+            try await session.updateDiscordRecognizedRoster(.init(userIds: ["11"], revision: 1))
+            XCTFail("An explicit reset must release the native session")
+        } catch DaveError.notConfigured {}
+    }
+
+    func testCiphertextCeilingAndCStringSafety() throws {
+        let decryptor = try DaveDecryptor()
+        let encryptor = try DaveEncryptor()
+        XCTAssertEqual(encryptor.maxCiphertextByteSize(mediaType: .audio,
+            frameSize: DaveCoreSafetyLimits.maximumMediaFrameBytes), DaveCoreSafetyLimits.maximumCiphertextBytes)
+        let oversized = Data(repeating: 1, count: DaveCoreSafetyLimits.maximumCiphertextBytes + 1)
+        XCTAssertThrowsError(try decryptor.decrypt(mediaType: .audio, encryptedFrame: oversized)) { error in
+            guard case DaveError.payloadTooLarge(kind: "ciphertext", maximum: _, actual: _) = error else {
+                return XCTFail("Expected pre-native ciphertext limit")
+            }
+        }
+        XCTAssertThrowsError(try DaveCoreInputValidator.validateRecognizedUserIds(["11\u{0}22"]))
+    }
 }

@@ -52,6 +52,13 @@ public final class DaveLogger: @unchecked Sendable {
         let bridge = DaveLogCallbackBridge(minSeverity: minSeverity, callback: callback)
         DaveLogger.activeBridge = bridge
 
+        installNativeSink()
+    }
+
+    // Native's default stdout logger prints raw MLS messages. Keep one
+    // process-wide trampoline installed even when no subscriber is present.
+    static func installNativeSink() { _ = nativeSink }
+    private static let nativeSink: Void = {
         daveSetLogSinkCallback { severity, file, line, message in
             guard let bridge = DaveLogger.activeBridge else { return }
             let swiftSeverity = DaveLoggingSeverity(severity)
@@ -63,11 +70,11 @@ public final class DaveLogger: @unchecked Sendable {
                 bridge.callback(swiftSeverity, fileStr, Int(line), messageStr)
             }
         }
-    }
+    }()
 
     /// Disables the global logging sink and stops receiving log messages.
     public static func removeLogSink() {
-        daveSetLogSinkCallback(nil)
+        installNativeSink()
         DaveLogger.activeBridge = nil
     }
 }

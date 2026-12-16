@@ -29,6 +29,7 @@ public final class DaveEncryptor {
 
     /// Creates a new media frame encryptor.
     public init() throws {
+        DaveLogger.installNativeSink()
         guard let handle = daveEncryptorCreate() else {
             throw DaveError.encryptorCreationFailed
         }
@@ -58,6 +59,7 @@ public final class DaveEncryptor {
 
     /// Sets the key ratchet for encryption.
     public func setKeyRatchet(_ keyRatchet: DaveKeyRatchet) {
+        guard self.keyRatchet !== keyRatchet else { return }
         // Retain before crossing the native boundary so the handle remains
         // valid even when the caller supplied a temporary local value.
         if let previous = self.keyRatchet, previous !== keyRatchet {
@@ -112,6 +114,9 @@ public final class DaveEncryptor {
         // `setKeyRatchet`); a no-op on the common steady-state path.
         retiredRatchets.prune()
         let maxCapacity = maxCiphertextByteSize(mediaType: mediaType, frameSize: frame.count)
+        guard (frame.count...DaveCoreSafetyLimits.maximumCiphertextBytes).contains(maxCapacity) else {
+            throw DaveError.invalidState(message: "Invalid native ciphertext capacity")
+        }
         var encryptedData = Data(count: maxCapacity)
         var bytesWritten: Int = 0
 
@@ -136,6 +141,9 @@ public final class DaveEncryptor {
             throw DaveError.encryptionFailed(reason: DaveEncryptorResultCode(result))
         }
 
+        guard (0...maxCapacity).contains(bytesWritten) else {
+            throw DaveError.invalidState(message: "Invalid native ciphertext length")
+        }
         // Return a right-sized, zero-based copy. `prefix` would hand back a
         // slice that retains the full max-capacity allocation and carries a
         // non-zero startIndex (so caller `result[0]` would trap).

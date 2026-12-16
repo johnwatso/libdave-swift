@@ -5,9 +5,8 @@ import CDave
 public actor DaveSessionCoordinator {
     private struct ProcessedMlsTransition {
         let kind: DaveTransitionKind
-        let didApply: Bool
-        let outboundRatchet: DaveKeyRatchet?
-        let ratchetGeneration: UInt64?
+        let outboundRatchet: DaveKeyRatchet
+        let ratchetGeneration: UInt64
     }
 
     /// Label of the dedicated queue, also used by the test that verifies actor
@@ -56,6 +55,9 @@ public actor DaveSessionCoordinator {
     /// Gateway-controlled transition IDs are handles, not ordering evidence.
     private var ratchetGenerationCounter: UInt64 = 0
     private var activeRatchetGeneration: UInt64?
+    // A departure revokes every epoch staged before the roster notification.
+    // Only a subsequent verified MLS change can supply a replacement key.
+    private var revokedThroughGeneration: UInt64?
     /// One decryptor per remote user, created lazily on first decrypt and kept
     /// in step with the MLS roster after each applied welcome/commit.
     private var decryptors: [String: DaveDecryptor] = [:]
@@ -173,6 +175,8 @@ public actor DaveSessionCoordinator {
         // them to run. A recovery must never be poisoned by an old failure.
         sessionGeneration &+= 1
         session?.reset()
+        session = nil
+        passthroughMode = false
 
         // All cryptors hold ratchets from the old session generation. Drop
         // both directions so media fails closed until the next MLS transition
@@ -183,6 +187,7 @@ public actor DaveSessionCoordinator {
         activeTransitionId = nil
         ratchetGenerationCounter = 0
         activeRatchetGeneration = nil
+        revokedThroughGeneration = nil
         decryptors.removeAll()
         assignedSsrcs.removeAll()
         transitions = DaveTransitionStore()
@@ -224,6 +229,11 @@ public actor DaveSessionCoordinator {
 
     /// Rebuilds only the encryptor, preserving session state but invalidating existing ratchets.
     public func rebuildEncryptor() throws {
+        // SetKeyRatchet restarts the native nonce. A fresh encryptor must
+        // never be paired with a previously active sending key.
+        guard activeOutboundRatchet == nil else {
+            throw DaveError.invalidState(message: "An active sender requires a fresh MLS epoch")
+        }
         encryptorGeneration &+= 1
         let generation = encryptorGeneration
         // Tear down the old native state before a throwing allocation so a
@@ -243,12 +253,6 @@ public actor DaveSessionCoordinator {
             Task {
                 await self.handleProtocolVersionChanged(from: generation)
             }
-        }
-
-        // Reapply only the active ratchet. The native MLS session may already
-        // be ahead of outbound media while a future ratchet waits for Execute.
-        if let activeOutboundRatchet {
-            encryptor?.setKeyRatchet(activeOutboundRatchet)
         }
 
         lastTransitionTimestamp = Date()
@@ -276,12 +280,9 @@ public actor DaveSessionCoordinator {
                 transition,
                 recognizedRoster: recognizedRoster
             )
-            guard processed.didApply,
-                  let ratchet = processed.outboundRatchet,
-                  let ratchetGeneration = processed.ratchetGeneration else { return }
             activateOutboundRatchet(
-                ratchet,
-                ratchetGeneration: ratchetGeneration,
+                processed.outboundRatchet,
+                ratchetGeneration: processed.ratchetGeneration,
                 transitionId: nil,
                 reason: "legacy \(processed.kind.rawValue) processing"
             )
@@ -353,12 +354,22 @@ public actor DaveSessionCoordinator {
         try ensureAcceptingGatewayEvents()
         guard session != nil, selfUserId != nil else { throw DaveError.notConfigured }
         try validateDiscordUserIds(snapshot.userIds)
+        let previouslyAuthorized = (roster.recognized ?? []).union(roster.unrecognized)
         try roster.accept(snapshot)
-        do {
-            try verifyCurrentRoster()
-        } catch {
-            failClosed(error, context: "Recognized roster update")
-            throw error
+        let departed = previouslyAuthorized.subtracting(snapshot.userIds)
+        // A disconnect precedes its removal Commit. Only previously verified
+        // members may enter this wait. Welcome/Commit still verify the full
+        // resulting roster, including every new member, under the real policy.
+        try roster.verify(selfUserId: selfUserId, policy: .report)
+        if limits.unrecognizedRosterMemberPolicy == .failClosed, !roster.unrecognized.isEmpty {
+            guard departed.isSuperset(of: roster.unrecognized) else {
+                let error = DaveError.unrecognizedRosterMembers(userIds: roster.unrecognized)
+                failClosed(error, context: "Recognized roster update")
+                throw error
+            }
+            revokedThroughGeneration = ratchetGenerationCounter
+            for id in roster.unrecognized { decryptors[id] = nil }
+            beginMediaReadinessWait(reason: "Awaiting verified MLS removal")
         }
     }
 
@@ -452,26 +463,22 @@ public actor DaveSessionCoordinator {
                 transition,
                 recognizedRoster: recognizedRoster
             )
-            if processed.didApply,
-               let ratchet = processed.outboundRatchet,
-               let ratchetGeneration = processed.ratchetGeneration {
-                let executeAlreadySeen = try stageOutboundTransition(
-                    id: transitionId, ratchet: ratchet, source: kind,
-                    ratchetGeneration: ratchetGeneration,
-                    protocolVersion: pendingProtocolVersion ?? protocolVersion
+            let executeAlreadySeen = try stageOutboundTransition(
+                id: transitionId, ratchet: processed.outboundRatchet, source: kind,
+                ratchetGeneration: processed.ratchetGeneration,
+                protocolVersion: pendingProtocolVersion ?? protocolVersion
+            )
+            // Initialization has no Ready/Execute exchange. Ordinary IDs
+            // require Execute, which may already have arrived on resume.
+            if transitionId == 0 {
+                activateStagedTransition(transitionId, reason: "initialization \(kind.rawValue)")
+            } else if executeAlreadySeen {
+                activateStagedTransition(transitionId, reason: "Execute arrived before \(kind.rawValue)")
+            } else if activeOutboundRatchet == nil {
+                beginMediaReadinessWait(
+                    reason: "\(kind.rawValue.capitalized) applied; waiting for Execute Transition \(transitionId)",
+                    timeout: recoveryTimeout
                 )
-                // Initialization has no Ready/Execute exchange. Ordinary IDs
-                // require Execute, which may already have arrived on resume.
-                if transitionId == 0 {
-                    activateStagedTransition(transitionId, reason: "initialization \(kind.rawValue)")
-                } else if executeAlreadySeen {
-                    activateStagedTransition(transitionId, reason: "Execute arrived before \(kind.rawValue)")
-                } else if activeOutboundRatchet == nil {
-                    beginMediaReadinessWait(
-                        reason: "\(kind.rawValue.capitalized) applied; waiting for Execute Transition \(transitionId)",
-                        timeout: recoveryTimeout
-                    )
-                }
             }
             let actions: [DiscordDaveOutboundAction] = transitionId == 0 ? [] : [.transitionReady(transitionId)]
             storeLedgerResult(
@@ -607,6 +614,9 @@ public actor DaveSessionCoordinator {
                 guard let session, let selfUserId else {
                     throw DaveError.notConfigured
                 }
+                guard protocolVersion != self.protocolVersion, revokedThroughGeneration == nil else {
+                    throw DaveError.invalidState(message: "Retained epoch cannot reinstall the current sender key")
+                }
                 session.setProtocolVersion(version: protocolVersion)
                 pendingProtocolVersion = protocolVersion
                 pendingEpoch = epoch
@@ -660,7 +670,9 @@ public actor DaveSessionCoordinator {
         let earlyReset = transitions.staged[0]?.executeSeen == true
         let executeAlreadySeen = transitions.staged[transitionId]?.executeSeen == true
         self.protocolVersion = protocolVersion
+        let snapshot = roster.currentSnapshot
         try recreateSessionState()
+        if let snapshot { try roster.accept(snapshot) }
         if executeAlreadySeen && !earlyReset {
             stageExecuteBeforeMls(transitionId)
         }
@@ -774,7 +786,7 @@ public actor DaveSessionCoordinator {
         // This remains for advanced/manual integrations and passthrough tests,
         // but it must not override a known staged transition. Production voice
         // clients should call `executeDiscordTransition` instead.
-        guard pendingTransitionId == nil, transitions.staged.isEmpty else {
+        guard revokedThroughGeneration == nil, pendingTransitionId == nil, transitions.staged.isEmpty else {
             return evaluateMediaReadinessWatchdog()
         }
         setMediaReady(true, reason: reason ?? "host marked media ready")
@@ -816,6 +828,10 @@ public actor DaveSessionCoordinator {
         // Zero-configuration: automatically map new SSRCs to the Opus codec.
         // Assign once per SSRC; this runs per 20ms audio frame, so the native
         // call is skipped for SSRCs already assigned on this encryptor.
+        if !assignedSsrcs.contains(ssrc), assignedSsrcs.count >= DaveCoreSafetyLimits.maximumRosterMembers {
+            throw DaveError.payloadTooLarge(kind: "SSRC count", maximum: DaveCoreSafetyLimits.maximumRosterMembers,
+                                            actual: assignedSsrcs.count + 1)
+        }
         if assignedSsrcs.insert(ssrc).inserted {
             encryptor.assignSsrcToCodec(ssrc: ssrc, codec: .opus)
         }
@@ -839,8 +855,10 @@ public actor DaveSessionCoordinator {
     ///   - userId: Discord user ID of the sender.
     /// - Returns: Decrypted plaintext frame bytes.
     public func decryptDiscordAudioFrame(_ encryptedFrame: Data, from userId: String) throws -> Data {
-        guard encryptedFrame.count <= limits.maximumMediaFrameBytes else {
-            throw DaveError.invalidMediaFrameSize(actual: encryptedFrame.count, maximum: limits.maximumMediaFrameBytes)
+        let maximum = min(limits.maximumMediaFrameBytes, DaveCoreSafetyLimits.maximumMediaFrameBytes)
+        let ciphertextLimit = maximum + DaveCoreSafetyLimits.framingAllowance
+        guard encryptedFrame.count <= ciphertextLimit else {
+            throw DaveError.invalidMediaFrameSize(actual: encryptedFrame.count, maximum: ciphertextLimit)
         }
         guard session != nil else {
             throw DaveError.notConfigured
@@ -849,8 +867,17 @@ public actor DaveSessionCoordinator {
             throw DaveError.mediaNotReady
         }
         try validateDiscordUserId(userId)
+        if limits.unrecognizedRosterMemberPolicy == .failClosed {
+            guard roster.recognized?.contains(userId) == true, roster.userIds.contains(userId) else {
+                throw DaveError.unrecognizedRosterMembers(userIds: [userId])
+            }
+        }
         let decryptor = try decryptorForUser(userId)
-        return try decryptor.decrypt(mediaType: .audio, encryptedFrame: encryptedFrame)
+        let plaintext = try decryptor.decrypt(mediaType: .audio, encryptedFrame: encryptedFrame)
+        guard plaintext.count <= maximum else {
+            throw DaveError.invalidMediaFrameSize(actual: plaintext.count, maximum: maximum)
+        }
+        return plaintext
     }
 
     /// MLS roster after the most recently applied transition, as decimal
@@ -1219,7 +1246,10 @@ public actor DaveSessionCoordinator {
                 transitionId: transitionId,
                 payload: Data("\(protocolVersion):\(epoch)".utf8)
             )
-            if let cached = cachedLedgerResult(
+            // Discord reuses ID zero on each sole-member reset. After
+            // establishment the prior Prepare belongs to a different group.
+            if !(epoch == 1 && appliedTransitionCount > 0),
+               let cached = cachedLedgerResult(
                 for: key,
                 payload: Data("\(protocolVersion):\(epoch)".utf8)
             ) {
@@ -1476,7 +1506,6 @@ public actor DaveSessionCoordinator {
             )
             return ProcessedMlsTransition(
                 kind: .welcome,
-                didApply: true,
                 outboundRatchet: ratchet,
                 ratchetGeneration: ratchetGeneration
             )
@@ -1492,16 +1521,9 @@ public actor DaveSessionCoordinator {
             }
 
             guard !commitResult.isIgnored else {
-                handshakeState = .ready
-                lastMlsError = nil
-                lastRecoveryAction = .processCommit
-                emit(.commitProcessed, outcome: .observed, payloadByteCount: commitData.count, detail: "ignored")
-                return ProcessedMlsTransition(
-                    kind: .commit,
-                    didApply: false,
-                    outboundRatchet: nil,
-                    ratchetGeneration: nil
-                )
+                // The replay ledger handles duplicates. A new announcement
+                // ignored by native produced no ratchet to acknowledge.
+                throw DaveError.handshakeFailed(reason: "Native MLS ignored the announced commit")
             }
             guard let ratchet = session.getKeyRatchet(userId: selfUserId) else {
                 throw DaveError.ratchetFailed(userId: selfUserId, reason: "Could not retrieve key ratchet after commit")
@@ -1527,7 +1549,6 @@ public actor DaveSessionCoordinator {
             )
             return ProcessedMlsTransition(
                 kind: .commit,
-                didApply: true,
                 outboundRatchet: ratchet,
                 ratchetGeneration: ratchetGeneration
             )
@@ -1593,7 +1614,8 @@ public actor DaveSessionCoordinator {
               let ratchetGeneration = staged.ratchetGeneration else {
             return false
         }
-        guard activeRatchetGeneration.map({ ratchetGeneration > $0 }) ?? true else {
+        guard revokedThroughGeneration.map({ ratchetGeneration > $0 }) ?? true,
+              activeRatchetGeneration.map({ ratchetGeneration > $0 }) ?? true else {
             transitions.removeStaged(transitionId)
             pendingTransitionId = transitions.stagedIDs.first
             return false
@@ -1918,6 +1940,7 @@ public actor DaveSessionCoordinator {
         activeTransitionId = nil
         ratchetGenerationCounter = 0
         activeRatchetGeneration = nil
+        revokedThroughGeneration = nil
         decryptors.removeAll()
         assignedSsrcs.removeAll()
         // Ledger entries and queued bytes are bound to the revoked generation.
@@ -1929,6 +1952,8 @@ public actor DaveSessionCoordinator {
         pendingTransitionId = nil
         pendingProtocolVersion = nil
         roster = DaveRoster()
+        session = nil
+        externalSenderData = nil
         readiness.clear()
         handshakeState = .failed
         lastMlsError = reason
@@ -2045,6 +2070,7 @@ public actor DaveSessionCoordinator {
 
     private func validateDiscordUserIds(_ userIds: [String]) throws {
         try validateRosterCount(userIds.count)
+        try DaveCoreInputValidator.validateRecognizedUserIds(userIds)
         for userId in userIds {
             try validateDiscordUserId(userId)
         }
@@ -2067,6 +2093,7 @@ public actor DaveSessionCoordinator {
     }
 
     private func validateMlsPayload(_ payload: Data, kind: String) throws {
+        try DaveCoreInputValidator.validateMlsPayload(payload, kind: kind)
         guard payload.count <= limits.maximumMlsPayloadBytes else {
             throw DaveError.payloadTooLarge(
                 kind: kind,

@@ -23,7 +23,7 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
 
         let externalSender = try helper.readPayload(named: "EXTERNAL_SENDER")
 
-        let sessionA = DaveSessionCoordinator()
+        let sessionA = DaveSessionCoordinator(limits: .init(unrecognizedRosterMemberPolicy: .failClosed))
         let sessionB = DaveSessionCoordinator()
         let sessionC = DaveSessionCoordinator()
         try await sessionA.configureForDiscordVoice(groupId: groupId, selfUserId: userA, protocolVersion: 1)
@@ -85,6 +85,12 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(ciphertext.count, plaintext.count)
         let decrypted = try await sessionB.decryptDiscordAudioFrame(ciphertext, from: userA)
         XCTAssertEqual(decrypted, plaintext)
+
+        let large = Data(repeating: 0x61, count: DaveCoreSafetyLimits.maximumMediaFrameBytes)
+        let sealed = try await sessionA.encryptDiscordAudioFrame(large, ssrc: 42)
+        XCTAssertGreaterThan(sealed.count, large.count)
+        let opened = try await sessionB.decryptDiscordAudioFrame(sealed, from: userA)
+        XCTAssertEqual(opened, large)
 
         // Add a third member at epoch one. Existing members apply the same
         // commit, the joiner applies its live Welcome, and nonzero transition
@@ -274,6 +280,42 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
                 XCTAssertEqual(decrypted, plaintext, "\(member.userId) decrypting C after transition \(arrival.transitionId)")
             }
         }
+
+        // Leaf 4 is the last arrival. Pause before processing the signed
+        // removal, including during duplicate Execute and until the new key.
+        let remaining = Array(members.dropLast())
+        let snapshot = DiscordDaveRosterSnapshot(userIds: remaining.map(\.userId), revision: 5)
+        let remove = try helper.exchange(command: "REMOVE", payload: Data([4]), response: "REMOVE_PROPOSAL")
+        var removalCommit: Data?
+        for member in remaining {
+            try await member.session.updateDiscordRecognizedRoster(snapshot)
+            let proposals = try await member.session.processDiscordProposalsForOutbound(remove, rosterRevision: 5)
+            if case .mlsCommitWelcome(let bytes) = proposals.outboundActions.first {
+                removalCommit = removalCommit ?? bytes
+            }
+        }
+        let duplicate = await sessionA.executeDiscordTransition(3)
+        XCTAssertFalse(duplicate.mediaReady)
+        do {
+            _ = try await sessionA.encryptDiscordAudioFrame(plaintext, ssrc: 42)
+            XCTFail("departed participant still has this key")
+        } catch DaveError.mediaNotReady {}
+        for member in remaining {
+            let staged = try await member.session.processDiscordCommitForOutbound(
+                try XCTUnwrap(removalCommit), transitionId: 4, rosterRevision: 5
+            )
+            if member.userId == userA { XCTAssertFalse(staged.mediaReady) }
+            XCTAssertEqual(Set(staged.rosterUserIds), Set(snapshot.userIds))
+            let activated = await member.session.executeDiscordTransition(4)
+            XCTAssertTrue(activated.mediaReady)
+        }
+        let after = try await sessionA.encryptDiscordAudioFrame(plaintext, ssrc: 42)
+        let recovered = try await sessionB.decryptDiscordAudioFrame(after, from: userA)
+        XCTAssertEqual(recovered, plaintext)
+        do {
+            _ = try await sessionA.rebuildEncryptor()
+            XCTFail("Reinstalling the same ratchet would restart the native nonce")
+        } catch DaveError.invalidState {}
     }
 
     func testEarlyResetReplaysOneKeyPackageAndRecoveryBatchIsAtomic() async throws {
@@ -305,7 +347,6 @@ final class RuntimeMLSIntegrationTests: XCTestCase {
 
         // Invalid transition recovery needs two slots for the notification
         // and fresh key package. Neither may escape on a one-slot outbox.
-        try await coordinator.updateDiscordRecognizedRoster(.init(userIds: ["22"], revision: 1))
         let failed = try await coordinator.consumeDiscordGatewayEvent(
             .commit(
                 Data(),

@@ -29,7 +29,7 @@ Add a tagged release to `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/johnwatso/libdave-swift.git", exact: "4.0.1")
+    .package(url: "https://github.com/johnwatso/libdave-swift.git", exact: "5.0.0")
 ]
 ```
 
@@ -48,13 +48,18 @@ In Xcode, use **File → Add Package Dependencies…**, enter the repository URL
 
 ## Quick start
 
+For the 5.0.0 candidate use an immutable commit until the tag exists. See [breaking changes](CHANGELOG.md). Serialize gateway delivery, update the snapshot on authenticated Clients Connect and Client Disconnect, and retain the revision through in-place resume. Reinstall it after explicit reset and configuration. Internal epoch-one preparation and invalid-transition recovery preserve it. Never derive authority from MLS membership. Check for a failed handshake even when an event returns without throwing.
+
 Feed the coordinator the real DAVE payloads received from Discord's Voice gateway. Use the **voice channel Snowflake** as the MLS group ID. Passing the guild ID can let a Welcome succeed while later Commits are ignored. Channel and user IDs must be non-zero decimal Discord Snowflakes.
 
 ```swift
 import Foundation
 import libdave_swift
 
-let coordinator = DaveSessionCoordinator(authSessionId: persistentSessionID)
+let coordinator = DaveSessionCoordinator(
+    authSessionId: persistentSessionID,
+    limits: .init(unrecognizedRosterMemberPolicy: .failClosed)
+)
 
 try await coordinator.configureDiscordVoiceSession(
     groupId: voiceChannelID,
@@ -97,7 +102,7 @@ try await deliver(transition)
 // A successful initialization Welcome (ID zero) activates immediately.
 // For other IDs, handle Execute only when the gateway actually sends it.
 var ready = transition.mediaReady
-if transitionID != 0 && !ready && !transition.needsRecovery {
+if transitionID != 0 && !transition.needsRecovery {
     try await waitForMatchingExecute(transitionID)
     let executed = try await coordinator.consumeDiscordGatewayEvent(
         .executeTransition(transitionID)

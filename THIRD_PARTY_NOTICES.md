@@ -63,7 +63,13 @@ validated against the pinned source before application.
 The build uses the pinned libdave commit time for OpenSSL's build date.
 OpenSSL also embeds absolute paths for its module and engine directories.
 A checkout at another path may therefore produce a different archive.
-The reference build uses the macOS CI runner's checkout path.
+Use `Scripts/build-native-framework.sh --reference` on a clean disposable
+macOS runner with the pinned Xcode. This fixes the native work root at
+`/Users/runner/work/libdave-swift/libdave-swift/.build/native-rebuild`
+regardless of checkout location. Use that absolute path in the comparison
+and helper commands. The script refuses to reuse an existing reference tree.
+The second patch adds a test-only external sender method for signed removals.
+No test helper is linked into the distributed archive.
 
 CI compares every shipped file with the reference build before running MLS
 integration against the checked-in library. To reproduce the comparison, run

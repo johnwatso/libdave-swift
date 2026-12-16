@@ -7,6 +7,24 @@ repository_root="$(cd "${script_dir}/.." && pwd)"
 # shellcheck source=../Native/versions.env
 source "${repository_root}/Native/versions.env"
 
+actual_xcode_version="$(xcodebuild -version | awk 'NR == 1 { print $2 }')"
+actual_xcode_build_version="$(xcodebuild -version | awk 'NR == 2 { print $3 }')"
+if [[ "$actual_xcode_version" != "$XCODE_VERSION" || "$actual_xcode_build_version" != "$XCODE_BUILD_VERSION" ]]; then
+  echo "Require Xcode $XCODE_VERSION ($XCODE_BUILD_VERSION), found $actual_xcode_version ($actual_xcode_build_version)" >&2
+  exit 1
+fi
+
+# The shipped archive contains absolute source and OpenSSL install paths.
+# Keep the reference work tree fixed even when the repository moves. Never
+# reuse a pre-existing tree for a release comparison.
+if [[ "${1:-}" == --reference ]]; then
+  export DAVE_NATIVE_WORK_DIR=/Users/runner/work/libdave-swift/libdave-swift/.build/native-rebuild
+  mkdir -p "$(dirname "$DAVE_NATIVE_WORK_DIR")"
+  mkdir -m 700 "$DAVE_NATIVE_WORK_DIR" || {
+    echo "Reference build requires a clean, disposable runner" >&2
+    exit 1
+  }
+fi
 native_work_dir="${DAVE_NATIVE_WORK_DIR:-${repository_root}/.build/native-rebuild}"
 source_dir="${native_work_dir}/src/libdave"
 build_dir="${native_work_dir}/build"
@@ -38,6 +56,9 @@ elif ! git -C "${source_dir}" apply --unidiff-zero --reverse --check "${patch_fi
   exit 1
 fi
 
+# This header is used exclusively by the integration executable.
+git -C "${source_dir}" apply "${repository_root}/Native/patches/0002-test-remove-proposal.patch"
+
 # OpenSSL embeds a build date in libcrypto. Use the pinned commit time and
 # rebuild dependencies rather than accepting objects from an older cache.
 export SOURCE_DATE_EPOCH="$(git -C "${source_dir}" show -s --format=%ct HEAD)"
@@ -54,11 +75,6 @@ actual_cmake_version="$(${cmake_path} --version | awk 'NR == 1 { print $3 }')"
 [[ "${actual_cmake_version}" == "${CMAKE_VERSION}" ]]
 actual_ninja_version="$(${ninja_path} --version)"
 [[ "${actual_ninja_version}" == "${NINJA_VERSION}" ]]
-actual_xcode_version="$(xcodebuild -version | awk 'NR == 1 { print $2 }')"
-actual_xcode_build_version="$(xcodebuild -version | awk 'NR == 2 { print $3 }')"
-[[ "${actual_xcode_version}" == "${XCODE_VERSION}" ]]
-[[ "${actual_xcode_build_version}" == "${XCODE_BUILD_VERSION}" ]]
-
 # The pinned vcpkg ports require pkg-config while packaging OpenSSL. macOS does
 # not ship it, so build a pinned pkgconf from the same vcpkg revision rather
 # than relying on an unrecorded Homebrew installation.

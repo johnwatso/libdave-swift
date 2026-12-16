@@ -1,5 +1,6 @@
 import hashlib
 import pathlib
+import os
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,28 @@ class NativeFrameworkComparisonTests(unittest.TestCase):
         (framework / "SHA256SUMS").write_text(
             f"{digest}  Frameworks/Dave.xcframework/macos-arm64/libdave_merged.a\n"
         )
+
+    def test_verifier_rejects_incomplete_manifest_and_links(self):
+        framework = pathlib.Path(self.temporary_directory.name) / "copy"
+        shutil.copytree(REPOSITORY_ROOT / "Frameworks/Dave.xcframework", framework)
+
+        def verify():
+            return subprocess.run(
+                [str(REPOSITORY_ROOT / "Scripts/verify-native-provenance.sh")],
+                env=dict(os.environ, DAVE_FRAMEWORK_ROOT=str(framework)),
+                capture_output=True, check=False, text=True,
+            )
+
+        self.assertEqual(verify().returncode, 0)
+        manifest = framework / "SHA256SUMS"
+        original = manifest.read_text()
+        manifest.write_text("")
+        self.assertIn("unverified files", verify().stderr)
+        manifest.write_text(original + original)
+        self.assertIn("duplicate", verify().stderr)
+        manifest.write_text(original)
+        (framework / "alias").symlink_to("Info.plist")
+        self.assertIn("symlinks", verify().stderr)
 
     def compare(self):
         return subprocess.run(

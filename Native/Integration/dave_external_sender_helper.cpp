@@ -7,6 +7,20 @@
 
 #include "external_sender.h"
 
+// Test-only extension of the pinned external sender. Use the same signer
+// and group as the Add proposals so the library verifies a real removal.
+namespace discord::dave::test {
+std::vector<uint8_t> ExternalSender::ProposeRemove(uint32_t epoch, uint32_t leaf)
+{
+    const auto proposal = ::mlspp::Proposal{::mlspp::Remove{::mlspp::LeafIndex{leaf}}};
+    auto message = ::mlspp::external_proposal(
+      ciphersuite_, groupId_, epoch, proposal, signerIndex_, *signaturePrivateKey_);
+    ::mlspp::tls::ostream out;
+    out << false << std::vector<::mlspp::MLSMessage>{message};
+    return out.bytes();
+}
+} // namespace discord::dave::test
+
 namespace {
 
 std::string Hex(const std::vector<uint8_t>& bytes)
@@ -96,6 +110,11 @@ int main(int argc, char** argv)
         std::string line;
         const std::string addPrefix = "ADD_PACKAGE ";
         while (std::getline(std::cin, line)) {
+            if (line.rfind("REMOVE ", 0) == 0) {
+                const auto leaf = static_cast<uint32_t>(std::stoul(line.substr(7), nullptr, 16));
+                std::cout << "REMOVE_PROPOSAL " << Hex(sender.ProposeRemove(epoch++, leaf)) << std::endl;
+                continue;
+            }
             if (line.rfind(addPrefix, 0) != 0) {
                 throw std::runtime_error("expected ADD_PACKAGE command");
             }

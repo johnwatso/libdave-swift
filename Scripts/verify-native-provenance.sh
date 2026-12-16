@@ -20,15 +20,30 @@ import sys
 framework = pathlib.Path(sys.argv[1])
 checksum_file = pathlib.Path(sys.argv[2])
 prefix = "Frameworks/Dave.xcframework/"
+entries = list(framework.rglob("*"))
+if framework.is_symlink() or any(item.is_symlink() for item in entries):
+    raise SystemExit("framework symlinks are not permitted")
+files = {item.relative_to(framework).as_posix() for item in entries
+         if item.is_file() and item != checksum_file}
+required = {"macos-arm64/libdave_merged.a", "BUILD-METADATA.json", "Info.plist",
+            "SBOM.spdx.json", "macos-arm64/Headers/dave/dave.h"}
+if not required <= files:
+    raise SystemExit("missing required framework files")
 for line in checksum_file.read_text().splitlines():
     expected, recorded_path = line.split("  ", 1)
     if not recorded_path.startswith(prefix):
         raise SystemExit(f"unexpected checksum path: {recorded_path}")
-    artifact = framework / recorded_path.removeprefix(prefix)
+    relative = recorded_path.removeprefix(prefix)
+    if relative not in files:
+        raise SystemExit(f"duplicate or unexpected checksum path: {relative}")
+    files.remove(relative)
+    artifact = framework / relative
     actual = hashlib.sha256(artifact.read_bytes()).hexdigest()
     if actual != expected:
         raise SystemExit(f"checksum mismatch: {artifact}")
     print(f"{recorded_path}: OK")
+if files:
+    raise SystemExit(f"unverified files: {sorted(files)}")
 PY
 
 python3 - "${repository_root}/Native/versions.env" "${metadata_file}" <<'PY'

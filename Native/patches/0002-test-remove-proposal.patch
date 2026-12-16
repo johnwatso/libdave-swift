@@ -1,0 +1,6 @@
+--- a/cpp/test/external_sender.h
++++ b/cpp/test/external_sender.h
+@@ -14,2 +14,3 @@
+     std::vector<uint8_t> GetMarshalledExternalSender();
++    std::vector<uint8_t> ProposeRemove(uint32_t epoch, uint32_t leaf);
+     std::vector<uint8_t> ProposeAdd(uint32_t epoch, std::vector<uint8_t> const& keyPackage);

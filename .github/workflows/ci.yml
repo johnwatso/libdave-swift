@@ -121,6 +121,8 @@ jobs:
         run: swift test --sanitize=thread -Xswiftc -DDAVE_DEFAULT_ACTOR_EXECUTOR
 
   native-integration:
+    env:
+      DAVE_REFERENCE_ROOT: /Users/runner/work/libdave-swift/libdave-swift/.build/native-rebuild
     # Captured Welcome bytes are bound to an ephemeral HPKE key package and
     # cannot exercise a later checkout. Rebuild the pinned native inputs and
     # use the resulting test-only external sender to generate a live,
@@ -134,7 +136,7 @@ jobs:
         run: python3 -m unittest discover -s Tests/Scripts -p 'test_*.py'
 
       - name: Rebuild pinned native framework and integration helper
-        run: Scripts/build-native-framework.sh
+        run: Scripts/build-native-framework.sh --reference
 
       # The checked-in framework is the binary Package.swift links for tests
       # and downstream consumers. Bind those exact bytes to this clean rebuild
@@ -142,7 +144,7 @@ jobs:
       - name: Compare pinned rebuild with shipped framework
         run: |
           python3 Scripts/compare-native-frameworks.py \
-            .build/native-rebuild/output/Dave.xcframework \
+            "$DAVE_REFERENCE_ROOT/output/Dave.xcframework" \
             Frameworks/Dave.xcframework
 
       # Keep failed comparisons inspectable without accepting the rebuild.
@@ -151,7 +153,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-rebuild
-          path: .build/native-rebuild/output/Dave.xcframework/
+          path: ${{ env.DAVE_REFERENCE_ROOT }}/output/Dave.xcframework/
           retention-days: 2
 
       - name: Verify shipped framework provenance
@@ -159,7 +161,7 @@ jobs:
 
       - name: Run real MLS join, rekey, and media round trip against shipped framework
         env:
-          DAVE_EXTERNAL_SENDER_HELPER: ${{ github.workspace }}/.build/native-rebuild/build/integration/dave_external_sender_helper
+          DAVE_EXTERNAL_SENDER_HELPER: ${{ env.DAVE_REFERENCE_ROOT }}/build/integration/dave_external_sender_helper
         run: |
           test -x "$DAVE_EXTERNAL_SENDER_HELPER"
           swift test --filter RuntimeMLSIntegrationTests

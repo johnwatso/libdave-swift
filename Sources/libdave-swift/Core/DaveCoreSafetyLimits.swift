@@ -11,6 +11,9 @@ public enum DaveCoreSafetyLimits {
     public static let maximumRosterMembers = 1_000
     public static let maximumRecognizedUserIdBytes = 128
     public static let maximumMediaFrameBytes = 65_535
+    // Pinned libdave GetMaxCiphertextByteSize: tag, size, marker, transform padding.
+    static let framingAllowance = 8 + 1 + 2 + 64
+    public static let maximumCiphertextBytes = maximumMediaFrameBytes + framingAllowance
 }
 
 /// Shared validation for every public Core path that accepts untrusted bytes.
@@ -37,6 +40,7 @@ internal enum DaveCoreInputValidator {
         // The array-count ceiling alone is insufficient: `strdup` below the
         // validation boundary would still duplicate one arbitrarily large ID.
         for userId in userIds {
+            guard !userId.utf8.contains(0) else { throw DaveError.invalidDiscordUserId(userId) }
             let byteCount = userId.utf8.count
             guard byteCount <= DaveCoreSafetyLimits.maximumRecognizedUserIdBytes else {
                 throw DaveError.payloadTooLarge(
