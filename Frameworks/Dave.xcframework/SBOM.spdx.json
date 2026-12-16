@@ -1,7 +1,7 @@
 {
   "SPDXID": "SPDXRef-DOCUMENT",
   "creationInfo": {
-    "created": "2026-08-26T00:00:00Z",
+    "created": "2026-12-16T00:00:00Z",
     "creators": [
       "Tool: libdave-swift reproducible native build"
     ]
@@ -10,7 +10,7 @@
   "documentDescribes": [
     "SPDXRef-DaveFramework"
   ],
-  "documentNamespace": "https://github.com/johnwatso/libdave-swift/sbom/dave-framework-52cd56dc",
+  "documentNamespace": "https://github.com/johnwatso/libdave-swift/sbom/dave-framework-52cd56dc-openssl-3.5.10-xcode-27A266a",
   "name": "Dave.xcframework native dependency SBOM",
   "packages": [
     {
@@ -25,6 +25,12 @@
     },
     {
       "SPDXID": "SPDXRef-libdave",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "3564e0d26fa143bbbd0659bd92b50fb89db2a9f17e0e8edb95d5861b046f8ffd"
+        }
+      ],
       "copyrightText": "Copyright (c) 2024 Discord",
       "downloadLocation": "git+https://github.com/discord/libdave.git@52cd56dc550f447fb354b3a06c9e2d2e2a4309c6",
       "externalRefs": [
@@ -43,6 +49,12 @@
     },
     {
       "SPDXID": "SPDXRef-mlspp",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "7a9d6318627e548903bc65c3dc5a4de4a90290983efea9a49af8561ed3f999f5"
+        }
+      ],
       "copyrightText": "Copyright (c) 2018, Cisco Systems",
       "downloadLocation": "git+https://github.com/cisco/mlspp.git@1cc50a124a3bc4e143a787ec934280dc70c1034d",
       "externalRefs": [
@@ -61,12 +73,18 @@
     },
     {
       "SPDXID": "SPDXRef-OpenSSL",
-      "copyrightText": "Copyright (c) 1998-2022 The OpenSSL Project",
-      "downloadLocation": "https://github.com/openssl/openssl/archive/openssl-3.0.7.tar.gz",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+        }
+      ],
+      "copyrightText": "Copyright (c) 1998-2026 The OpenSSL Project",
+      "downloadLocation": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
-          "referenceLocator": "pkg:generic/openssl@3.0.7",
+          "referenceLocator": "pkg:generic/openssl@3.5.10",
           "referenceType": "purl"
         }
       ],
@@ -75,10 +93,16 @@
       "licenseDeclared": "Apache-2.0",
       "name": "OpenSSL libcrypto",
       "supplier": "Organization: OpenSSL Software Foundation",
-      "versionInfo": "3.0.7"
+      "versionInfo": "3.5.10"
     },
     {
       "SPDXID": "SPDXRef-nlohmann-json",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406"
+        }
+      ],
       "copyrightText": "Copyright (c) 2013-2022 Niels Lohmann",
       "downloadLocation": "https://github.com/nlohmann/json/archive/v3.11.3.tar.gz",
       "externalRefs": [

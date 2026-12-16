@@ -12,7 +12,7 @@ Candidate for Swift 6 on Apple Silicon macOS 26+. See the README for the new gat
 - The strict policy pauses media on departure until a verified replacement epoch activates. Internal epoch-one and invalid-transition recovery preserve authorization. Explicit reset or configuration clears it and disables passthrough.
 - Only a newer native generation may activate. Ignored commits trigger recovery. Rebuilding an active encryptor throws to avoid restarting its nonce. Rejoin with fresh MLS state instead.
 - Core bounds payloads and roster strings. The 65,535-byte plaintext ceiling allows separate native ciphertext overhead. Native stdout tracing is disabled by default. Opt-in sinks receive sensitive data and must remain private.
-- The bundled reference archive comes from the pinned macOS rebuild. CI checks all bytes and a five-member MLS loopback with signed removal. The native toolchain and absolute work path remain pinned.
+- The bundled reference archive comes from the pinned macOS rebuild. CI checks all bytes and a five-member MLS loopback with signed removal. OpenSSL 3.5.10 LTS replaces 3.0.7. The Xcode 27.0 reference build verifies sources before extraction and produces identical archives across different clean work paths.
 
 ## [4.0.1] - 2026-12-15
 

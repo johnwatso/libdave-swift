@@ -1,166 +1,120 @@
 #!/bin/bash
 set -euo pipefail
-
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repository_root="$(cd "${script_dir}/.." && pwd)"
-
-# shellcheck source=../Native/versions.env
-source "${repository_root}/Native/versions.env"
-
-actual_xcode_version="$(xcodebuild -version | awk 'NR == 1 { print $2 }')"
-actual_xcode_build_version="$(xcodebuild -version | awk 'NR == 2 { print $3 }')"
-if [[ "$actual_xcode_version" != "$XCODE_VERSION" || "$actual_xcode_build_version" != "$XCODE_BUILD_VERSION" ]]; then
-  echo "Require Xcode $XCODE_VERSION ($XCODE_BUILD_VERSION), found $actual_xcode_version ($actual_xcode_build_version)" >&2
+umask 022
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C TZ=UTC ZERO_AR_DATE=1
+unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH LIBRARY_PATH \
+  CMAKE_PREFIX_PATH CMAKE_TOOLCHAIN_FILE PKG_CONFIG_PATH OPENSSL_ROOT_DIR MAKEFLAGS ARCHFLAGS
+repository_root="$(cd "$(dirname "$0")/.." && pwd -P)"
+source "$repository_root/Native/versions.env"
+export SOURCE_DATE_EPOCH MACOSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET"
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export CC=clang CXX=clang++
+[[ "$(uname -m)" == arm64 && "$(xcodebuild -version)" == "$(printf 'Xcode %s\nBuild version %s' "$XCODE_VERSION" "$XCODE_BUILD_VERSION")" \
+   && "$(xcrun --sdk macosx --show-sdk-build-version)" == "$SDK_BUILD_VERSION" ]] || {
+  echo "Require arm64 Xcode $XCODE_VERSION ($XCODE_BUILD_VERSION), macOS SDK build $SDK_BUILD_VERSION" >&2
   exit 1
-fi
-
-# The shipped archive contains absolute source and OpenSSL install paths.
-# Keep the reference work tree fixed even when the repository moves. Never
-# reuse a pre-existing tree for a release comparison.
-if [[ "${1:-}" == --reference ]]; then
-  export DAVE_NATIVE_WORK_DIR=/Users/runner/work/libdave-swift/libdave-swift/.build/native-rebuild
-  mkdir -p "$(dirname "$DAVE_NATIVE_WORK_DIR")"
-  mkdir -m 700 "$DAVE_NATIVE_WORK_DIR" || {
-    echo "Reference build requires a clean, disposable runner" >&2
-    exit 1
-  }
-fi
-native_work_dir="${DAVE_NATIVE_WORK_DIR:-${repository_root}/.build/native-rebuild}"
-source_dir="${native_work_dir}/src/libdave"
-build_dir="${native_work_dir}/build"
-output_dir="${native_work_dir}/output"
-framework_dir="${output_dir}/Dave.xcframework"
-
-mkdir -p "${native_work_dir}/src" "${output_dir}"
-
-if [[ ! -d "${source_dir}/.git" ]]; then
-  git clone --filter=blob:none "${LIBDAVE_REPOSITORY}" "${source_dir}"
-fi
-
-git -C "${source_dir}" fetch --quiet origin "${LIBDAVE_REVISION}"
-# This checkout is owned exclusively by this script. Restore the pinned tree on
-# every run so an interrupted prior patch application cannot affect the output.
-git -C "${source_dir}" checkout --quiet --detach --force "${LIBDAVE_REVISION}"
-git -C "${source_dir}" submodule update --init --recursive
-
-actual_libdave_revision="$(git -C "${source_dir}" rev-parse HEAD)"
-actual_vcpkg_revision="$(git -C "${source_dir}/cpp/vcpkg" rev-parse HEAD)"
-[[ "${actual_libdave_revision}" == "${LIBDAVE_REVISION}" ]]
-[[ "${actual_vcpkg_revision}" == "${VCPKG_REVISION}" ]]
-
-patch_file="${repository_root}/Native/patches/0001-generic-persisted-key-store.patch"
-if git -C "${source_dir}" apply --unidiff-zero --check "${patch_file}" 2>/dev/null; then
-  git -C "${source_dir}" apply --unidiff-zero "${patch_file}"
-elif ! git -C "${source_dir}" apply --unidiff-zero --reverse --check "${patch_file}" 2>/dev/null; then
-  echo "Pinned libdave checkout does not match the persisted-key patch" >&2
-  exit 1
-fi
-
-# This header is used exclusively by the integration executable.
-git -C "${source_dir}" apply "${repository_root}/Native/patches/0002-test-remove-proposal.patch"
-
-# OpenSSL embeds a build date in libcrypto. Use the pinned commit time and
-# rebuild dependencies rather than accepting objects from an older cache.
-export SOURCE_DATE_EPOCH="$(git -C "${source_dir}" show -s --format=%ct HEAD)"
-export VCPKG_KEEP_ENV_VARS=SOURCE_DATE_EPOCH
-export VCPKG_BINARY_SOURCES=clear
-export ZERO_AR_DATE=1
-vcpkg_dir="${source_dir}/cpp/vcpkg"
-if [[ ! -x "${vcpkg_dir}/vcpkg" ]]; then
-  "${vcpkg_dir}/bootstrap-vcpkg.sh" -disableMetrics
-fi
-cmake_path="$("${vcpkg_dir}/vcpkg" fetch cmake | tail -n 1)"
-ninja_path="$("${vcpkg_dir}/vcpkg" fetch ninja | tail -n 1)"
-actual_cmake_version="$(${cmake_path} --version | awk 'NR == 1 { print $3 }')"
-[[ "${actual_cmake_version}" == "${CMAKE_VERSION}" ]]
-actual_ninja_version="$(${ninja_path} --version)"
-[[ "${actual_ninja_version}" == "${NINJA_VERSION}" ]]
-# The pinned vcpkg ports require pkg-config while packaging OpenSSL. macOS does
-# not ship it, so build a pinned pkgconf from the same vcpkg revision rather
-# than relying on an unrecorded Homebrew installation.
-pkg_tools_root="${native_work_dir}/pkg-tools"
-pkgconf_path="${pkg_tools_root}/arm64-osx/tools/pkgconf/pkgconf"
-if [[ ! -x "${pkgconf_path}" ]]; then
-  "${vcpkg_dir}/vcpkg" install pkgconf:arm64-osx --x-install-root="${pkg_tools_root}"
-fi
-actual_pkgconf_version="$(${pkgconf_path} --version)"
-[[ "${actual_pkgconf_version}" == "${PKGCONF_VERSION}" ]]
-tool_bin_dir="${native_work_dir}/tools/bin"
-mkdir -p "${tool_bin_dir}"
-ln -sf "${pkgconf_path}" "${tool_bin_dir}/pkg-config"
-
-env PATH="${tool_bin_dir}:${PATH}" "${cmake_path}" \
-  --fresh \
-  -G Ninja \
-  -S "${repository_root}/Native" \
-  -B "${build_dir}" \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOS_DEPLOYMENT_TARGET}" \
-  -DCMAKE_MAKE_PROGRAM="${ninja_path}" \
-  -DCMAKE_TOOLCHAIN_FILE="${vcpkg_dir}/scripts/buildsystems/vcpkg.cmake" \
-  -DDAVE_SOURCE_DIR="${source_dir}" \
-  -DVCPKG_INSTALLED_DIR="${build_dir}/vcpkg_installed" \
-  -DVCPKG_MANIFEST_DIR="${source_dir}/cpp/vcpkg-alts/openssl_3" \
-  -DVCPKG_TARGET_TRIPLET=arm64-osx
-
-"${cmake_path}" --build "${build_dir}" --config Release --parallel
-
-libdave_archive="${build_dir}/libdave-build/libdave.a"
-dependency_lib_dir="${build_dir}/vcpkg_installed/arm64-osx/lib"
-merged_archive="${output_dir}/libdave_merged.a"
-
-for required_archive in \
-  "${libdave_archive}" \
-  "${dependency_lib_dir}/libbytes.a" \
-  "${dependency_lib_dir}/libtls_syntax.a" \
-  "${dependency_lib_dir}/libhpke.a" \
-  "${dependency_lib_dir}/libmlspp.a" \
-  "${dependency_lib_dir}/libcrypto.a"; do
-  [[ -f "${required_archive}" ]] || {
-    echo "Missing expected static archive: ${required_archive}" >&2
-    exit 1
-  }
-done
-
-env ZERO_AR_DATE=1 /usr/bin/libtool -static -o "${merged_archive}" \
-  "${libdave_archive}" \
-  "${dependency_lib_dir}/libbytes.a" \
-  "${dependency_lib_dir}/libtls_syntax.a" \
-  "${dependency_lib_dir}/libhpke.a" \
-  "${dependency_lib_dir}/libmlspp.a" \
-  "${dependency_lib_dir}/libcrypto.a"
-
-if [[ -e "${framework_dir}" ]]; then
-  /bin/rm -rf "${framework_dir}"
-fi
-xcodebuild -create-xcframework \
-  -library "${merged_archive}" \
-  -headers "${source_dir}/cpp/includes" \
-  -output "${framework_dir}"
-
-metadata_file="${framework_dir}/BUILD-METADATA.json"
-python3 - "${metadata_file}" <<PY
-import json
-import pathlib
-import sys
-
-metadata = {
-    "schemaVersion": 1,
-    "libdave": {"repository": "${LIBDAVE_REPOSITORY}", "revision": "${LIBDAVE_REVISION}", "tag": "${LIBDAVE_TAG}"},
-    "vcpkg": {"revision": "${VCPKG_REVISION}", "builtinBaseline": "${VCPKG_BASELINE}"},
-    "mlspp": {"revision": "${MLSPP_REVISION}"},
-    "openssl": {"version": "${OPENSSL_VERSION}"},
-    "nlohmannJson": {"version": "${NLOHMANN_JSON_VERSION}"},
-    "cmake": {"version": "${CMAKE_VERSION}"},
-    "ninja": {"version": "${NINJA_VERSION}"},
-    "pkgconf": {"version": "${PKGCONF_VERSION}"},
-    "target": {"platform": "macOS", "architecture": "arm64", "deploymentTarget": "${MACOS_DEPLOYMENT_TARGET}"},
-    "xcode": {"version": "${XCODE_VERSION}", "buildVersion": "${XCODE_BUILD_VERSION}"},
 }
-pathlib.Path(sys.argv[1]).write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
-PY
+[[ $# == 0 || ( $# == 1 && "$1" == --reference ) ]] || { echo "Usage: $0 [--reference]" >&2; exit 1; }
 
+# Never pick up objects, generated config or source edits from another build.
+work="${DAVE_NATIVE_WORK_DIR:-$repository_root/.build/native-rebuild}"
+mkdir -p "$(dirname "$work")"
+mkdir -m 700 "$work" || { echo "Choose a fresh DAVE_NATIVE_WORK_DIR" >&2; exit 1; }
+work="$(cd "$work" && pwd -P)"
+source_dir="$work/src/libdave"
+build_dir="$work/build"
+output_dir="$work/output"
+framework_dir="$output_dir/Dave.xcframework"
+prefix="$work/deps"
+mkdir -p "$output_dir" "$work/src" "$prefix"
+jobs="${DAVE_NATIVE_JOBS:-6}"
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]]
+
+# An optional local cache holds only archives. Always verify a private copy.
+extract_archive() {
+  local name="$1" url="$2" digest="$3" archive="$work/source.tar.gz"
+  if [[ -n "${DAVE_NATIVE_DOWNLOADS:-}" ]]; then
+    cp "$DAVE_NATIVE_DOWNLOADS/${url##*/}" "$archive"
+  else
+    curl --fail --silent --show-error --location --proto '=https' --retry 3 "$url" -o "$archive"
+  fi
+  [[ "$(shasum -a 256 "$archive" | cut -d' ' -f1)" == "$digest" ]] || {
+    echo "Checksum mismatch for $name" >&2; exit 1
+  }
+  mkdir "$work/src/$name"
+  tar -xzf "$archive" --strip-components=1 -C "$work/src/$name"
+  rm "$archive"
+}
+extract_archive libdave "https://codeload.github.com/discord/libdave/tar.gz/$LIBDAVE_REVISION" "$LIBDAVE_SHA256"
+extract_archive mlspp "https://codeload.github.com/cisco/mlspp/tar.gz/$MLSPP_REVISION" "$MLSPP_SHA256"
+extract_archive json "https://codeload.github.com/nlohmann/json/tar.gz/v$NLOHMANN_JSON_VERSION" "$NLOHMANN_JSON_SHA256"
+extract_archive cmake "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/cmake-$CMAKE_VERSION-macos-universal.tar.gz" "$CMAKE_SHA256"
+extract_archive openssl "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" "$OPENSSL_SHA256"
+cmake_path="$work/src/cmake/CMake.app/Contents/bin/cmake"
+[[ "$("$cmake_path" --version | awk 'NR==1 {print $3}')" == "$CMAKE_VERSION" ]]
+cmp "$work/src/libdave/LICENSE" "$repository_root/ThirdPartyLicenses/libdave-MIT.txt"
+cmp "$work/src/mlspp/LICENSE" "$repository_root/ThirdPartyLicenses/mlspp-BSD-2-Clause.txt"
+sed "s/ *$//" "$work/src/json/LICENSE.MIT" | cmp - "$repository_root/ThirdPartyLicenses/nlohmann-json-MIT.txt"
+cmp "$work/src/openssl/LICENSE.txt" "$repository_root/ThirdPartyLicenses/OpenSSL-Apache-2.0.txt"
+# Apply only inside the extracted source, even if work is in a Git checkout.
+(
+  cd "$source_dir"
+  patch -p1 -F 0 < "$repository_root/Native/patches/0001-generic-persisted-key-store.patch"
+  patch -p1 -F 0 < "$repository_root/Native/patches/0002-test-remove-proposal.patch"
+)
+
+# Build in-tree using relative source names. No temporary install locations in
+# buildinfo.h, and no dynamic module or system config loading in the consumer.
+crypto="$work/src/openssl"
+(
+  cd "$crypto"
+  /usr/bin/perl ./Configure darwin64-arm64-cc no-shared no-tests no-module no-dso no-autoload-config \
+    --prefix=/var/empty/libdave --openssldir=/var/empty/libdave/ssl \
+    "-mmacosx-version-min=$MACOS_DEPLOYMENT_TARGET"
+  make -j"$jobs" build_generated
+  make -j"$jobs" libcrypto.a
+)
+
+# No package registry or host libraries. Use explicit paths for OpenSSL,
+# nlohmann_json and MLSPP in every dependent project.
+configure_native() {
+  local src="$1" build="$2"
+  shift 2
+  "$cmake_path" --fresh -S "$src" -B "$build" -G "Unix Makefiles" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET" \
+    -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON \
+    -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF \
+    -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$work=/native -ffile-prefix-map=${work#/private}=/native" \
+    "$@"
+  "$cmake_path" --build "$build" --parallel "$jobs"
+}
+configure_native "$work/src/json" "$work/json-build" -DJSON_BuildTests=OFF
+"$cmake_path" --install "$work/json-build"
+deps=(
+  "-Dnlohmann_json_DIR=$prefix/share/cmake/nlohmann_json"
+  "-DOPENSSL_INCLUDE_DIR=$crypto/include"
+  "-DOPENSSL_CRYPTO_LIBRARY=$crypto/libcrypto.a"
+  -DOPENSSL_USE_STATIC_LIBS=TRUE -DOPENSSL_SSL_LIBRARY:FILEPATH=
+  "-DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew;/usr/local" -DPKG_CONFIG_EXECUTABLE:FILEPATH=
+)
+configure_native "$work/src/mlspp" "$work/mls-build" "${deps[@]}" \
+  -DMLS_CXX_NAMESPACE=mlspp -DDISABLE_GREASE=ON -DTESTING=OFF
+"$cmake_path" --install "$work/mls-build"
+configure_native "$repository_root/Native" "$build_dir" "${deps[@]}" \
+  -DMLSPP_DIR="$prefix/share/MLSPP" -DDAVE_SOURCE_DIR="$source_dir" \
+  -DDAVE_OPENSSL_VERSION="$OPENSSL_VERSION"
+
+merged_archive="$output_dir/libdave_merged.a"
+/usr/bin/libtool -static -o "$merged_archive" \
+  "$build_dir/libdave-build/libdave.a" \
+  "$prefix/lib/libbytes.a" "$prefix/lib/libtls_syntax.a" \
+  "$prefix/lib/libhpke.a" "$prefix/lib/libmlspp.a" "$crypto/libcrypto.a"
+
+xcodebuild -create-xcframework -library "$merged_archive" \
+  -headers "$source_dir/cpp/includes" -output "$framework_dir"
+
+python3 "$repository_root/Scripts/native-metadata.py" > "$framework_dir/BUILD-METADATA.json"
 cp "${repository_root}/Native/SBOM.spdx.json" "${framework_dir}/SBOM.spdx.json"
 mkdir -p "${framework_dir}/Licenses"
 cp "${repository_root}"/ThirdPartyLicenses/*.txt "${framework_dir}/Licenses/"

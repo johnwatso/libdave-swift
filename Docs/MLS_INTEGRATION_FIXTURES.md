@@ -10,8 +10,9 @@ Build the pinned native framework and test-only external sender, then run the
 Swift integration test:
 
 ```bash
-Scripts/build-native-framework.sh
-DAVE_EXTERNAL_SENDER_HELPER="$PWD/.build/native-rebuild/build/integration/dave_external_sender_helper" \
+export DAVE_NATIVE_WORK_DIR="$(mktemp -d)/build-root"
+Scripts/build-native-framework.sh --reference
+DAVE_EXTERNAL_SENDER_HELPER="$DAVE_NATIVE_WORK_DIR/build/integration/dave_external_sender_helper" \
   swift test --filter RuntimeMLSIntegrationTests
 ```
 

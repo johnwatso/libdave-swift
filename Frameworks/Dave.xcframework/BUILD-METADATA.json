@@ -1,39 +1,42 @@
 {
   "cmake": {
+    "sha256": "51e12618829b811bba6f033ee8f39f6192da1b6abb20d82a7899d5134e879a4c",
     "version": "3.30.1"
   },
   "libdave": {
     "repository": "https://github.com/discord/libdave.git",
     "revision": "52cd56dc550f447fb354b3a06c9e2d2e2a4309c6",
+    "sha256": "3564e0d26fa143bbbd0659bd92b50fb89db2a9f17e0e8edb95d5861b046f8ffd",
     "tag": "v1.1.1/cpp"
   },
   "mlspp": {
-    "revision": "1cc50a124a3bc4e143a787ec934280dc70c1034d"
-  },
-  "ninja": {
-    "version": "1.12.1"
+    "revision": "1cc50a124a3bc4e143a787ec934280dc70c1034d",
+    "sha256": "7a9d6318627e548903bc65c3dc5a4de4a90290983efea9a49af8561ed3f999f5"
   },
   "nlohmannJson": {
+    "sha256": "0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406",
     "version": "3.11.3"
   },
   "openssl": {
-    "version": "3.0.7"
+    "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+    "version": "3.5.10"
   },
-  "pkgconf": {
-    "version": "2.4.3"
+  "recipeSHA256": {
+    "Native/CMakeLists.txt": "9c95ff7cc0b4715fafb097da27b2e2e33111e63d99f4ae5a2a6d45fc077483e3",
+    "Native/patches/0001-generic-persisted-key-store.patch": "6c2779d0f093a6e108352fbc970b69486e90b88317dae92ee543e700a73bcd74",
+    "Native/patches/0002-test-remove-proposal.patch": "79b03e8e6d79ea3446d8d700c7c74b01c328dc1767c35e96362fceda79a0175c",
+    "Scripts/build-native-framework.sh": "73f6e3f3b913bdaa4f09eec0a57bb631918c7832df7565a1f92f873698786cbc"
   },
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "sourceDateEpoch": 1769732177,
   "target": {
     "architecture": "arm64",
     "deploymentTarget": "26.0",
     "platform": "macOS"
   },
-  "vcpkg": {
-    "builtinBaseline": "d07689ef165f033de5c0710e4f67c193a85373e1",
-    "revision": "16c71a39e5a0fc0bdb3fad03beef8f38ee00ee3b"
-  },
   "xcode": {
-    "buildVersion": "17F113",
-    "version": "26.6"
+    "buildVersion": "27A266a",
+    "sdkBuildVersion": "26A425",
+    "version": "27.0"
   }
 }

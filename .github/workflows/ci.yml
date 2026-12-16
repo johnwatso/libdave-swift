@@ -122,7 +122,7 @@ jobs:
 
   native-integration:
     env:
-      DAVE_REFERENCE_ROOT: /Users/runner/work/libdave-swift/libdave-swift/.build/native-rebuild
+      DAVE_REFERENCE_ROOT: ${{ github.workspace }}/.build/native-rebuild
     # Captured Welcome bytes are bound to an ephemeral HPKE key package and
     # cannot exercise a later checkout. Rebuild the pinned native inputs and
     # use the resulting test-only external sender to generate a live,
@@ -131,6 +131,18 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Select pinned Xcode for the native reference build
+        run: |
+          source Native/versions.env
+          for developer in /Applications/Xcode*.app/Contents/Developer; do
+            if [[ "$(DEVELOPER_DIR="$developer" xcodebuild -version | tail -n 1)" == "Build version $XCODE_BUILD_VERSION" ]]; then
+              echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::Missing Xcode $XCODE_VERSION ($XCODE_BUILD_VERSION)"
+          exit 1
 
       - name: Test native framework comparison
         run: python3 -m unittest discover -s Tests/Scripts -p 'test_*.py'

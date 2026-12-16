@@ -51,14 +51,16 @@ the release candidate commit:
    embedded OpenSSL version. If the framework changed, rebuild it with
    `Scripts/build-native-framework.sh` and update the inventory, licenses, and
    SBOM together. Follow the [reference build procedure](../THIRD_PARTY_NOTICES.md#rebuilding)
-   since the OpenSSL archive records the build location.
+   using two clean directories on Xcode 27.0 (27A266a).
 
 5. Rebuild the immutable native inputs and run the live MLS loopback described
    in [MLS_INTEGRATION_FIXTURES.md](MLS_INTEGRATION_FIXTURES.md):
 
    ```sh
-   Scripts/build-native-framework.sh
-   DAVE_EXTERNAL_SENDER_HELPER="$PWD/.build/native-rebuild/build/integration/dave_external_sender_helper" \
+   export DAVE_NATIVE_WORK_DIR="$(mktemp -d)/build-root"
+   Scripts/build-native-framework.sh --reference
+   python3 Scripts/compare-native-frameworks.py "$DAVE_NATIVE_WORK_DIR/output/Dave.xcframework" Frameworks/Dave.xcframework
+   DAVE_EXTERNAL_SENDER_HELPER="$DAVE_NATIVE_WORK_DIR/build/integration/dave_external_sender_helper" \
      swift test --filter RuntimeMLSIntegrationTests
    ```
 
